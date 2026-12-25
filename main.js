@@ -52,14 +52,23 @@ const CFG = { maxWidth: 640, maxHeight: 4000, pad: 8, gap: 24, groupPad: 24, hea
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const isNoteNode = (n) => n.type === 'text' || (n.type === 'file' && /\.md$/i.test(n.file || ''));
 
+// Obsidian centres a canvas text node's content between two spacers: each one is
+// min(10% of the node's height - 3px, --size-4-4) tall. A node shorter than its
+// text plus both spacers clips, so the needed height has to include them.
+const centringSpace = (height, max) => 2 * Math.min(Math.max(0.1 * height - 3, 0), max);
+
 // ---------- 1. MEASURE: from the markdown and a width, never from the live node ----------
 // Mirrors a canvas text node's DOM so theme CSS applies. Verify these classes on desktop dev tools.
 const SHELL = ['canvas-node', 'canvas-node-container', 'canvas-node-content markdown-embed',
   'markdown-embed-content', 'markdown-preview-view markdown-rendered',
   'markdown-preview-sizer markdown-preview-section'];
 
-async function measure(env, view, markdown, sourcePath, width) {
+async function measure(env, view, markdown, sourcePath, width, opts) {
+  const o = opts || {};
   const doc = view.containerEl.ownerDocument;
+  const text = String(markdown == null ? '' : markdown);
+  // an empty node has no content to measure; saying "2 px" for it hides that
+  if (!text.trim()) return { height: 0, overflowX: 0, empty: true, contentHeight: 0 };
   let outer = null, leaf = null;
   for (const cls of SHELL) {
 
@@ -72,6 +81,13 @@ async function measure(env, view, markdown, sourcePath, width) {
     leaf = el;
   }
   outer.style.cssText += ';position:absolute;left:-100000px;top:0;visibility:hidden;width:' + width + 'px';
+  // Obsidian centres a canvas text node's content between two spacers whose height
+  // is min(10% of the node's height - 3px, 16px); they are sized from this variable,
+  // so the shell has to carry it or it measures the text block alone.
+  if (o.currentHeight) outer.style.setProperty('--canvas-node-height', o.currentHeight + 'px');
+  // the real node renders with the note's own text direction; without it, Arabic
+  // breaks lines differently and the measurement is of a different paragraph
+  leaf.setAttribute('dir', o.dir || 'auto');
   const component = new env.Component();
   component.load();
   view.containerEl.appendChild(outer); // outside the zoomed canvas layer
@@ -79,11 +95,13 @@ async function measure(env, view, markdown, sourcePath, width) {
     await env.MarkdownRenderer.render(env.app, markdown, leaf, sourcePath, component);
     if (doc.fonts) await doc.fonts.ready;
     // wait for images, embeds and post processors: two equal reads, 3 s at most
+    const sizer = leaf.querySelector('.markdown-preview-sizer') || leaf;
+    const contentNow = () => Math.max(sizer.scrollHeight || 0, sizer.offsetHeight || 0);
 
     let last = -1, same = 0;
     for (let i = 0; i < 30 && same < 2; i++) {
       await sleep(100);
-      const h = outer.offsetHeight;
+      const h = contentNow();
       const loading = Array.from(leaf.querySelectorAll('img')).some((img) => !img.complete);
       same = h === last && !loading ? same + 1 : 0;
       last = h;
@@ -92,14 +110,29 @@ async function measure(env, view, markdown, sourcePath, width) {
     for (const el of leaf.querySelectorAll('table, pre, mjx-container, img')) {
       overflowX = Math.max(overflowX, el.scrollWidth - leaf.clientWidth);
     }
-    if (outer.offsetHeight > 0) return { height: outer.offsetHeight, overflowX: Math.max(0, overflowX) };
+    const contentHeight = contentNow();
+    if (contentHeight > 0) {
+      const spacerMax = parseFloat(doc.defaultView.getComputedStyle(outer).getPropertyValue('--size-4-4')) || 16;
+      const spacer = (h) => centringSpace(h, spacerMax);
+      let need = contentHeight + spacer(o.currentHeight || contentHeight);
+      if (o.currentHeight && need > o.currentHeight) need = contentHeight + spacer(need);
+      const cs = doc.defaultView.getComputedStyle(sizer);
+      return {
+        height: Math.ceil(need),
+        overflowX: Math.max(0, overflowX),
+        contentHeight: contentHeight,
+        spacer: Math.round(need - contentHeight),
+        outerHeight: outer.offsetHeight,
+        style: { fontSize: cs.fontSize, lineHeight: cs.lineHeight, width: sizer.clientWidth },
+      };
+    }
     // keep the reason, so a report can say why nothing could be measured
     env.__cafLastMeasureFail = {
       at: Date.now(),
       width: width,
-      markdownChars: String(markdown || '').length,
+      markdownChars: text.length,
       shellHeight: outer.offsetHeight,
-      contentHeight: leaf.offsetHeight,
+      contentHeight: contentHeight,
       children: leaf.childElementCount,
       shellClass: outer.className,
     };
@@ -198,6 +231,7 @@ async function plan(original, needAt, cfg) {
         if (row) row.step = now === null ? 'not measured' : 'not a note';
         continue;
       }
+      if (now.empty) { if (row) row.step = 'empty node (no text to measure)'; continue; }
       if (row) row.required = { width: startW, height: Math.ceil(now.height) };
       if (now.height <= n.height + c.tol && now.overflowX <= c.tol) { // fits: never touched
         if (row) row.step = 'already fits';
@@ -335,11 +369,25 @@ async function runPass(env, view, cfg, why) {
   const before = canvas.getData().nodes;
   const memo = new Map(); // lives for this pass only
 
+  // the direction the real node renders with, read off its DOM when it is mounted
+  const dirOf = (id) => {
+    try {
+      const node = canvas.nodes.get(id);
+      const el = node && node.nodeEl && node.nodeEl.querySelector('.canvas-node-content');
+      const inner = el && el.querySelector('.markdown-preview-view');
+      const d = (el && el.getAttribute('dir')) || (inner && inner.getAttribute('dir'));
+      if (d) return d;
+    } catch (e) { /* fall through */ }
+    return 'auto';
+  };
+
   const result = await plan(before, async (n, width) => {
     const src = await sourceOf(env, n);
     if (!src) return false; // not a note: ignore
-    const key = n.id + ':' + width;
-    if (!memo.has(key)) memo.set(key, await measure(env, view, src.markdown, src.path, width));
+    const key = n.id + ':' + width + ':' + n.height;
+    if (!memo.has(key)) {
+      memo.set(key, await measure(env, view, src.markdown, src.path, width, { currentHeight: n.height, dir: dirOf(n.id) }));
+    }
     return memo.get(key);
   }, Object.assign({}, cfg, { skip: editing }));
   // the user may have moved something while we were measuring
@@ -704,8 +752,16 @@ async function probe(env, view) {
       const data = dataOf(textNode);
       const src = await sourceOf(env, data);
       if (src) {
-        const m = await measure(env, view, src.markdown, src.path, data.width);
-        out.measure = { id: data.id, width: data.width, height: m ? m.height : null, chars: String(src.markdown || '').length };
+        const m = await measure(env, view, src.markdown, src.path, data.width, { currentHeight: data.height, dir: 'auto' });
+        out.measure = {
+          id: data.id,
+          width: data.width,
+          height: m ? m.height : null,
+          chars: String(src.markdown || '').length,
+          contentHeight: m ? m.contentHeight : null,
+          spacer: m ? m.spacer : null,
+          style: m ? m.style : null,
+        };
       }
     } else {
       out.measure = { id: '', width: 0, height: null, error: 'this canvas has no text node to test' };
@@ -713,6 +769,28 @@ async function probe(env, view) {
   } catch (e) {
     out.measure = { id: '', width: 0, height: null, error: String((e && e.message) || e) };
   }
+  // the same node, as the app itself rendered it: the ground truth for the shell
+  try {
+    const mounted = all.filter((n) => {
+      try { return n.nodeEl && n.nodeEl.querySelector('.canvas-node-content .markdown-preview-sizer'); } catch (e) { return false; }
+    });
+    const pick = mounted.find((n) => dataOf(n).type === 'text') || mounted[0];
+    if (pick) {
+      const data = dataOf(pick);
+      const content = pick.nodeEl.querySelector('.canvas-node-content');
+      const sizer = content.querySelector('.markdown-preview-sizer');
+      out.dom = {
+        id: data.id,
+        type: data.type || '?',
+        width: data.width,
+        height: data.height,
+        sizer: sizer ? Math.round(sizer.scrollHeight) : null,
+        sizerWidth: sizer ? Math.round(sizer.clientWidth) : null,
+        box: Math.round(content.getBoundingClientRect().height),
+        dir: content.getAttribute('dir') || '(none)',
+      };
+    }
+  } catch (e) { /* nothing mounted to compare against */ }
   if (out.measure && out.measure.height === null && env.__cafLastMeasureFail) out.measureFail = env.__cafLastMeasureFail;
   return out;
 }
@@ -756,7 +834,16 @@ function formatReport(report, status) {
     if (pr.measure) {
       lines.push('measure test: ' + (pr.measure.id || '?') + ' at ' + pr.measure.width + ' px -> ' +
         (pr.measure.height === null ? 'COULD NOT BE MEASURED' + (pr.measure.error ? ' (' + pr.measure.error + ')' : '') : pr.measure.height + ' px high') +
-        (pr.measure.chars ? ' (' + pr.measure.chars + ' characters of markdown)' : ''));
+        (pr.measure.chars ? ' (' + pr.measure.chars + ' characters of markdown' + (pr.measure.contentHeight != null ? ', text block ' + pr.measure.contentHeight + ' px + ' + pr.measure.spacer + ' px centring space' : '') + ')' : ''));
+    }
+    if (pr.measure && pr.measure.style) {
+      lines.push('shell style: font ' + pr.measure.style.fontSize + ' / line ' + pr.measure.style.lineHeight + ', text width ' + pr.measure.style.width + ' px');
+    }
+    if (pr.dom) {
+      lines.push('the app\'s own render of ' + pr.dom.id + ' (' + pr.dom.type + ', ' + pr.dom.width + 'x' + pr.dom.height + ', dir=' + pr.dom.dir + '): text ' + pr.dom.sizer + ' px tall in a ' + pr.dom.sizerWidth + ' px wide box, inside a ' + pr.dom.box + ' px box');
+      if (pr.measure && pr.measure.height !== null) {
+        lines.push('shell vs the app for that node: ' + pr.measure.height + ' px needed by the shell' + (pr.measure.id === pr.dom.id ? '' : ' (measured on ' + pr.measure.id + ')'));
+      }
     }
     if (pr.measureFail) {
       lines.push('why measurement failed: shell height ' + pr.measureFail.shellHeight + ', content height ' + pr.measureFail.contentHeight +
@@ -1010,6 +1097,7 @@ module.exports.__test = {
   applySymmetry: applySymmetry,
   siblingRows: siblingRows,
   formatReport: formatReport,
+  centringSpace: centringSpace,
   CFG: CFG,
   PluginClass: CanvasAutoFitPlugin,
 };

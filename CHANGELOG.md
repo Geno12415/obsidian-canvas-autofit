@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.13
+
+Fixes the under-measurement that let "already fits" be reported for nodes whose
+text is visibly cut.
+
+- The height a node needs now includes the space Obsidian keeps above and below a
+  canvas text node's text. Its content sits between two spacers, each
+  min(10% of the node's height - 3px, 16px), and a node shorter than its text plus
+  both spacers clips. The shell was measuring the text block alone, so it was
+  short by up to 32 px - about one line of Arabic text - on every node it looked
+  at.
+- The shell now carries the node's height as `--canvas-node-height`, which is the
+  variable those spacers are sized from, and reads the text block from the
+  markdown sizer itself rather than from the outer box.
+- An empty node is reported as empty instead of as a 2 px size.
+- The shell now renders with the node's own text direction (read from the node's
+  content element when it is mounted, `auto` otherwise), so Arabic line breaking
+  is measured as it is displayed instead of as left-to-right.
+- The report now prints the shell's own font size, line height and text width,
+  the text block height and the centring space separately, and the app's own
+  render of the same node (its text height, its text width, its box height and
+  its direction) so the two can be compared line by line.
+
 ## 1.0.12
 
 - Fixed the guard that stopped every fit on the phone. It read `isEditing` as a
