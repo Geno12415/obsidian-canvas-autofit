@@ -372,6 +372,13 @@ function formatReport(report, data) {
         ? ', nothing measurable yet'
         : ', first measurable content after ' + r.firstMeasurableMs + ' ms')
   );
+  lines.push('written this pass: ' + (r.written || 0) + (r.capped && r.capped.length ? ', capped: ' + r.capped.join(', ') : ''));
+  lines.push(
+    r.fittedOnAttempt
+      ? 'fitted on pass ' + r.fittedOnAttempt + ' (trigger: ' + (r.fittedOnTrigger || '?') + ', ' +
+        (r.fittedAtMs || 0) + ' ms after the canvas appeared)'
+      : 'nothing fitted yet in this session'
+  );
   lines.push(
     'verify rounds (overlapping pairs found): ' +
       ((r.rounds && r.rounds.length) ? r.rounds.join(', ') : 'none')
@@ -576,29 +583,83 @@ function measureContent(node, padding, maxHeight) {
  * How wide the node's text would be on one line, in canvas units. Measured by
  * turning wrapping off for one read, then putting the style back.
  */
-function naturalWidthOf(node, padding) {
+/**
+ * Measure the content on its own, in a detached copy, so the box the node
+ * currently has can never feed back into what we measure. Two reads:
+ *   naturalWidthOf  - the text on one line, no wrapping, width auto
+ *   heightAtWidth   - the height the text needs when wrapped at a given width
+ */
+function cloneInner(node) {
   const el = canvasNodeEl(node);
-  if (!el) return 0;
+  if (!el) return null;
   const content = contentBoxOf(el);
-  if (!content) return 0;
+  if (!content) return null;
   const inner =
     content.querySelector('.markdown-preview-sizer') ||
     content.querySelector('.cm-content') ||
     content.querySelector('.markdown-embed-content') ||
+    content.firstElementChild ||
     content;
-  const previous = inner.style.whiteSpace;
-  let widest = 0;
+  const doc = el.ownerDocument;
+  if (!doc || !doc.body) return null;
+  return { content: content, inner: inner, doc: doc };
+}
+
+function measureInClone(node, opts) {
+  const parts = cloneInner(node);
+  if (!parts) return null;
+  const host = parts.doc.createElement('div');
+  host.setAttribute(
+    'style',
+    'position:absolute;left:-10000px;top:0;visibility:hidden;pointer-events:none;' +
+      'width:' + (opts.width ? opts.width + 'px' : 'auto') + ';max-width:none;height:auto;overflow:visible;'
+  );
+  host.className = parts.content.className || '';
+  let copy;
   try {
-    inner.style.whiteSpace = 'pre';
-    widest = inner.scrollWidth || 0;
+    copy = parts.inner.cloneNode(true);
   } catch (e) {
-    widest = 0;
-  } finally {
-    inner.style.whiteSpace = previous;
+    return null;
   }
-  if (!isFinite(widest) || widest <= 0) return 0;
-  const chrome = Math.max(0, node.width - content.clientWidth);
-  return Math.ceil(widest + chrome + padding);
+  copy.setAttribute(
+    'style',
+    'width:' + (opts.width ? '100%' : 'auto') + ';max-width:none;height:auto;overflow:visible;' +
+      'white-space:' + (opts.nowrap ? 'nowrap' : 'normal') + ';'
+  );
+  host.appendChild(copy);
+  let size = null;
+  try {
+    parts.doc.body.appendChild(host);
+    const rect = copy.getBoundingClientRect();
+    size = { width: Math.ceil(rect.width || 0), height: Math.ceil(rect.height || copy.scrollHeight || 0) };
+  } catch (e) {
+    size = null;
+  } finally {
+    try {
+      host.remove();
+    } catch (e) {
+      /* nothing to clean up */
+    }
+  }
+  if (!size || !isFinite(size.width) || !isFinite(size.height)) return null;
+  if (size.width <= 0 && size.height <= 0) return null;
+  return size;
+}
+
+function naturalWidthOf(node, padding) {
+  const size = measureInClone(node, { nowrap: true });
+  if (!size || size.width <= 0) return 0;
+  const parts = cloneInner(node);
+  const chrome = parts && parts.content.clientWidth ? Math.max(0, node.width - parts.content.clientWidth) : 0;
+  return Math.ceil(size.width + chrome + padding);
+}
+
+function heightAtWidth(node, width, padding) {
+  const size = measureInClone(node, { width: Math.max(60, width) });
+  if (!size || size.height <= 0) return 0;
+  const parts = cloneInner(node);
+  const chrome = parts && parts.content.clientHeight ? Math.max(0, node.height - parts.content.clientHeight) : 0;
+  return Math.ceil(size.height + chrome + padding);
 }
 
 function nextFrame(win) {
@@ -647,6 +708,59 @@ function applyChanges(canvas, changes) {
     }
   }
   return applied;
+}
+
+const MAX_WRITES_PER_NODE = 5;
+const GROWTH_FACTOR = 3;
+
+/**
+ * Apply a fit, never shrinking a node, never passing the absolute cap or three
+ * times the size it had when the canvas was opened, and never writing a node
+ * more than MAX_WRITES_PER_NODE times in one session.
+ * Returns {written, capped, changes}.
+ */
+function applyFitChanges(canvas, changes, session, caps) {
+  const written = [];
+  const capped = [];
+  const maxWidth = Math.max(120, Number(caps && caps.maxWidth) || DEFAULTS.maxWidth);
+  const maxHeight = Math.max(200, Number(caps && caps.maxHeight) || DEFAULTS.maxHeight);
+  for (const box of changes) {
+    const node = canvas.nodes && canvas.nodes.get ? canvas.nodes.get(box.id) : null;
+    if (!node) continue;
+    const currentW = Number(node.width) || 0;
+    const currentH = Number(node.height) || 0;
+    let start = (session.startSizes && session.startSizes.get(box.id)) || { width: currentW, height: currentH };
+    // A node smaller than the size we started from was changed outside this
+    // session (a file restore, or an undo): that size is the new baseline.
+    if (currentW > 0 && currentH > 0 && (currentW < start.width || currentH < start.height)) {
+      start = { width: currentW, height: currentH };
+      if (session.startSizes) session.startSizes.set(box.id, start);
+      if (session.writes) session.writes.set(box.id, 0);
+    }
+    const ceilingW = Math.min(maxWidth, Math.max(start.width, start.width * GROWTH_FACTOR));
+    const ceilingH = Math.min(maxHeight, Math.max(start.height, start.height * GROWTH_FACTOR));
+    const width = Math.max(currentW, Math.min(Number(box.width) || 0, ceilingW));
+    const height = Math.max(currentH, Math.min(Number(box.height) || 0, ceilingH));
+    if (!isFinite(width) || !isFinite(height) || width <= 0 || height <= 0) continue;
+    if (width === currentW && height === currentH && box.x === node.x && box.y === node.y) continue;
+    const count = (session.writes && session.writes.get(box.id)) || 0;
+    if (count >= MAX_WRITES_PER_NODE) {
+      if (capped.indexOf(box.id) === -1) capped.push(box.id);
+      continue;
+    }
+    try {
+      if (typeof node.moveAndResize === 'function') node.moveAndResize({ x: box.x, y: box.y, width: width, height: height });
+      else {
+        if (typeof node.moveTo === 'function') node.moveTo({ x: box.x, y: box.y });
+        if (typeof node.resize === 'function') node.resize({ width: width, height: height });
+      }
+      session.writes.set(box.id, count + 1);
+      written.push({ id: box.id, x: box.x, y: box.y, width: width, height: height });
+    } catch (e) {
+      /* skip a node that refuses the change */
+    }
+  }
+  return { written: written.length, capped: capped, changes: written };
 }
 
 /* ------------------------------------------------------------------ *
@@ -807,7 +921,6 @@ class CanvasAutoFitPlugin extends Plugin {
     };
     wrap('requestSave');
     wrap('importData');
-    this.observe(view, state);
     this.states.set(view, state);
     this.kick(view);
   }
@@ -887,56 +1000,36 @@ class CanvasAutoFitPlugin extends Plugin {
     const padding = this.settings.contentPadding;
     const maxWidth = Math.max(120, Number(this.settings.maxWidth) || DEFAULTS.maxWidth);
     const maxHeight = Math.max(200, Number(this.settings.maxHeight) || DEFAULTS.maxHeight);
-    const win = node.nodeEl && node.nodeEl.ownerDocument && node.nodeEl.ownerDocument.defaultView;
 
-    // Width first: the narrowest width that shows the text on one line, capped.
+    // Everything below is measured in a detached copy of the content, so this
+    // method never writes to the canvas and never reads the box it is sizing.
     const natural = this.settings.widen ? naturalWidthOf(node, padding) : 0;
     if (diag) diag.naturalWidth = natural;
-    let width = chooseWidth({ natural: natural, current: node.width, maxWidth: maxWidth });
-    if (width > node.width) {
-      try {
-        if (typeof node.resize === 'function') node.resize({ width: width, height: node.height });
-      } catch (e) {
-        /* leave the width alone and fit the height at the current width */
+    const width = Math.max(node.width, Math.min(chooseWidth({ natural: natural, current: node.width, maxWidth: maxWidth }), maxWidth));
+    const needed = heightAtWidth(node, width, padding);
+
+    if (!needed) {
+      // The clone could not be measured: fall back to the live box, height only.
+      const measured = measureContent(node, padding, maxHeight);
+      if (!measured) return why('could not measure: content not rendered yet');
+      if (measured.fits) {
+        if (diag) diag.reason = 'text already fits';
+        return { width: node.width, height: node.height };
       }
-      await nextFrame(win);
+      return { width: node.width, height: Math.min(maxHeight, Math.max(node.height, measured.height || node.height)) };
     }
 
-    let measured = measureContent(node, padding, maxHeight);
-    if (!measured) return why('could not measure: content not rendered yet');
-    if (diag) diag.hOverflow = measured.hOverflow;
-
-    // Text still running past the edge gets more room, once.
-    const wider = widthForNode({
-      natural: natural,
-      current: width,
-      maxWidth: maxWidth,
-      hOverflow: measured.hOverflow,
-      padding: padding,
-    });
-    if (wider === null) return why('clipped even at the max width'); // stay unfitted
-    if (wider > width) {
-      width = wider;
-      try {
-        if (typeof node.resize === 'function') node.resize({ width: width, height: node.height });
-      } catch (e) {
-        /* the height pass below still runs */
-      }
-      await nextFrame(win);
-      measured = measureContent(node, padding, maxHeight);
-      if (!measured) return why('could not measure after widening');
-      if (measured.hOverflow > 2) return why('still clipped after widening');
-    }
-
-    if (measured.fits) {
+    if (diag) diag.neededHeight = needed;
+    const height = Math.min(maxHeight, Math.max(node.height, needed));
+    if (width <= node.width && height <= node.height + 4) {
       if (diag) diag.reason = 'text already fits';
-      return { width: width, height: node.height };
+      return { width: node.width, height: node.height };
     }
-    return { width: width, height: measured.height || node.height };
+    return { width: width, height: height };
   }
 
   /** Re-read the canvas and pull apart anything Obsidian left overlapping. */
-  separateUntilClean(canvas, report) {
+  separateUntilClean(canvas, report, view) {
     const gap = Number(this.settings.gap) || DEFAULTS.gap;
     const groupPadding = Number(this.settings.groupPadding) || DEFAULTS.groupPadding;
     for (let round = 0; round < 3; round++) {
@@ -947,7 +1040,13 @@ class CanvasAutoFitPlugin extends Plugin {
       if (found === 0) return;
       const fix = separate(fresh, { gap: gap, groupPadding: groupPadding });
       if (!fix.changed) return;
-      if (applyChanges(canvas, fix.changes) === 0) return;
+      const session = this.sessions && this.sessions.get(view);
+      if (!session) return;
+      const moved = applyFitChanges(canvas, fix.changes, session, {
+        maxWidth: Number(this.settings.maxWidth) || DEFAULTS.maxWidth,
+        maxHeight: Number(this.settings.maxHeight) || DEFAULTS.maxHeight,
+      });
+      if (moved.written === 0) return;
     }
   }
 
@@ -966,6 +1065,15 @@ class CanvasAutoFitPlugin extends Plugin {
       if (!state) {
         state = new Map();
         this.fitted.set(view, state);
+      }
+      if (!this.sessions) this.sessions = new Map();
+      let session = this.sessions.get(view);
+      if (!session) {
+        session = { startSizes: new Map(), writes: new Map(), capped: [], lastSignature: '' };
+        for (const raw of data.nodes) {
+          if (raw.width > 0 && raw.height > 0) session.startSizes.set(raw.id, { width: raw.width, height: raw.height });
+        }
+        this.sessions.set(view, session);
       }
 
       // ---- diagnostics only: this changes no behaviour ----
@@ -1023,12 +1131,36 @@ class CanvasAutoFitPlugin extends Plugin {
         groupPadding: Number(this.settings.groupPadding) || DEFAULTS.groupPadding,
         desired: (n) => sizes.get(n.id) || null,
       });
+      const signature = JSON.stringify(plan.changes.map((c) => [c.id, c.x, c.y, c.width, c.height]).sort());
+      report.written = 0;
+      // After a revert, leave this canvas alone for a minute instead of fitting
+      // and reverting in a loop.
+      if (session.revertedAt && Date.now() - session.revertedAt < 60000) {
+        report.lastDuration = Date.now() - startedAt;
+        report.skippedFor = 'reverted recently';
+        return;
+      }
+      if (plan.changed && signature === session.lastSignature) {
+        // The same fit again: a fixed point. Write nothing.
+        report.lastDuration = Date.now() - startedAt;
+        report.unmeasurable = report.unmeasurable || 0;
+        console.log('Canvas Auto-Fit pass', report.lastTrigger, '- identical to the last fit, wrote nothing');
+        return;
+      }
       if (!plan.changed) {
         report.lastDuration = Date.now() - startedAt;
         console.log('Canvas Auto-Fit pass', report.lastTrigger, 'attempt', report.attempts, '- nothing to change,', report.lastDuration + 'ms');
         return;
       }
-      const applied = applyChanges(canvas, plan.changes);
+      const fit = applyFitChanges(canvas, plan.changes, session, {
+        maxWidth: Number(this.settings.maxWidth) || DEFAULTS.maxWidth,
+        maxHeight: Number(this.settings.maxHeight) || DEFAULTS.maxHeight,
+      });
+      report.written = fit.written;
+      report.capped = fit.capped;
+      const applied = fit.written;
+      if (applied > 0) session.lastSignature = signature;
+      const writtenIds = new Set(fit.changes.map((c) => c.id));
       const moved = new Map(plan.changes.map((box) => [box.id, box]));
       for (const raw of data.nodes) {
         if (!sizes.has(raw.id)) continue;
@@ -1050,16 +1182,20 @@ class CanvasAutoFitPlugin extends Plugin {
       }
       report.nodes = Array.from(entries.values());
       if (applied > 0) {
-        this.separateUntilClean(canvas, report);
+        this.separateUntilClean(canvas, report, view);
         const persisted = canvas.getData();
         const leftovers = findOverlaps(persisted, 1);
         if (leftovers.length > 0) {
           // Never leave the canvas worse than it was: put it back and forget
           // the record for this canvas so a later pass can try again.
-          const back = restorePlan(before, persisted);
+          const back = restorePlan(before, persisted).filter(
+            (c) => writtenIds.has(c.id) && c.width > 0 && c.height > 0
+          );
           if (back.length > 0) applyChanges(canvas, back);
           if (typeof canvas.requestSave === 'function') canvas.requestSave();
           state.clear();
+          session.lastSignature = signature;
+          session.revertedAt = Date.now();
           console.warn('Canvas Auto-Fit: fit reverted, ' + leftovers.length + ' overlapping pair(s) left');
           if (!view.__cafNotified) {
             view.__cafNotified = true;
@@ -1070,6 +1206,11 @@ class CanvasAutoFitPlugin extends Plugin {
             }
           }
           return;
+        }
+        if (!report.fittedOnAttempt) {
+          report.fittedOnAttempt = report.attempts;
+          report.fittedOnTrigger = report.lastTrigger;
+          report.fittedAtMs = Date.now() - (view.__cafKickAt || startedAt);
         }
         this.lastFit.set(view, before);
         if (typeof canvas.requestSave === 'function') canvas.requestSave();
@@ -1183,6 +1324,7 @@ module.exports.__test = {
   selectForMeasure: selectForMeasure,
   recordFit: recordFit,
   applyChanges: applyChanges,
+  applyFitChanges: applyFitChanges,
   pushHistory: pushHistory,
   DEFAULTS: DEFAULTS,
 };

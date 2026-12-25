@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.9
+
+- Width no longer grows without limit. The natural width was read from the
+  node's own box, so a wide box reported itself as needing to be wider. Width
+  and height are now measured on a detached copy of the content: the text on
+  one line with no wrapping for the width, and the height the text needs when
+  wrapped at the chosen width. The box a node has can no longer feed back into
+  its own measurement.
+- A fit is a fixed point: applying the same fit twice writes nothing the second
+  time.
+- A fit never shrinks a node, never passes the max width or max height, and
+  never grows a node past three times the size it had when the canvas opened.
+- A node written five times in one session is skipped and reported as capped.
+- Removed the DOM observer that turned the plugin's own writes into more passes.
+- A fit that cannot be made clean is reverted for the nodes it wrote, and that
+  canvas is left alone for a minute instead of fitting and reverting in a loop.
+- The report now shows how many nodes were written and which ones were capped.
+
 ## 1.0.8
 
 - Fix: the "already fitted" record no longer skips measurement. Every text and
@@ -12,6 +30,8 @@
   renders late (a phone taking about a second) is still fitted.
 - The report now says, per node, on which attempt it was measured.
 - Overflow under 4px counts as fitting, so rounding cannot add padding twice.
+- The report's summary now says which pass did the fitting, and whether it was the
+  open pass or a later one.
 
 ## 1.0.7
 
