@@ -49,6 +49,15 @@ function isEligible(n) {
   return false;
 }
 
+// How long after a canvas appears to try again. Slow phones take a second or
+// more to paint node contents, so the window has to outlast that.
+const RETRY_DELAYS = [100, 300, 600, 1000, 1500, 2500, 4000, 6000];
+
+function cumulativeRetryTimes() {
+  let total = 0;
+  return RETRY_DELAYS.map((d) => (total += d));
+}
+
 function textSignature(node) {
   if (!node) return null;
   if (node.type === 'text') return 't:' + String(node.text == null ? '' : node.text);
@@ -65,14 +74,10 @@ function selectForMeasure(data, state) {
   const out = [];
   for (const n of (data && data.nodes) || []) {
     if (!isEligible(n)) continue;
-    const prev = state && state.get ? state.get(n.id) : null;
-    // A note node's text lives in its file, which the canvas data does not
-    // carry, so it is always measured. Text nodes are skipped only when the
-    // text AND the size are exactly what we last fitted.
-    if (n.type === 'text' && prev) {
-      const sig = textSignature(n);
-      if (prev.sig === sig && n.width === prev.width && n.height === prev.height) continue;
-    }
+    // Every text and note node is measured on every pass. Skipping a node
+    // because a record says it was fitted is how clipped text survived: the
+    // record was trusted over what the node actually renders. A node is only
+    // ever skipped once its own measurement says nothing overflows.
     out.push(n);
   }
   return out;
@@ -329,7 +334,7 @@ function widthForNode(opts) {
   const maxWidth = Math.max(120, Number(o.maxWidth) || DEFAULTS.maxWidth);
   const base = chooseWidth({ natural: o.natural, current: o.current, maxWidth: maxWidth });
   const hOverflow = Math.max(0, Number(o.hOverflow) || 0);
-  if (hOverflow <= 2) return base;
+  if (hOverflow <= 4) return base;
   if (base >= maxWidth) return null;
   return Math.min(maxWidth, base + hOverflow + (Number(o.padding) || 0));
 }
@@ -378,6 +383,7 @@ function formatReport(report, data) {
     lines.push(
       n.id + ' [' + (n.type || '?') + '] ' + n.status.toUpperCase() +
         (n.reason ? ' (' + n.reason + ')' : '') +
+        (n.measured ? ' | measured on attempt ' + n.measuredOnAttempt : ' | not measured') +
         ' | before ' + before + ' | after ' + after
     );
   }
@@ -540,6 +546,8 @@ function measureContent(node, padding, maxHeight) {
   }
   // Grow by the amount the text overflows, and by nothing else. A node whose
   // text already fits returns {fits}, so a second pass can never add to it.
+  // A few pixels of rounding are not overflow: without this the padding would
+  // be added again on every pass.
   const overflow = tallest - content.clientHeight;
   if (!isFinite(overflow)) return null;
   // Text running past the right edge is clipped, whatever the height says.
@@ -557,8 +565,8 @@ function measureContent(node, padding, maxHeight) {
     protrude = 0;
   }
   const hOverflow = Math.max(0, Math.ceil(widest - content.clientWidth), protrude > 4 ? protrude : 0);
-  if (overflow <= 2 && hOverflow <= 2) return { fits: true, hOverflow: 0 };
-  if (overflow <= 2) return { fits: false, hOverflow: hOverflow, height: node.height };
+  if (overflow <= 4 && hOverflow <= 4) return { fits: true, hOverflow: 0 };
+  if (overflow <= 4) return { fits: false, hOverflow: hOverflow, height: node.height };
   const height = Math.ceil(Math.min(node.height + overflow + padding, maxHeight));
   if (!isFinite(height) || height <= node.height) return { fits: false, hOverflow: hOverflow, height: node.height };
   return { height: height, overflow: overflow, hOverflow: hOverflow, fits: false };
@@ -799,6 +807,7 @@ class CanvasAutoFitPlugin extends Plugin {
     };
     wrap('requestSave');
     wrap('importData');
+    this.observe(view, state);
     this.states.set(view, state);
     this.kick(view);
   }
@@ -813,12 +822,39 @@ class CanvasAutoFitPlugin extends Plugin {
     if (!this.kicks) this.kicks = new Map();
     const old = this.kicks.get(view);
     if (old) for (const t of old) clearTimeout(t);
-    const timers = [150, 900, 2200, 4500].map((delay) =>
+    let stopped = false;
+    const timers = RETRY_DELAYS.map((delay, index) =>
       setTimeout(() => {
-        if (this.kicks && this.kicks.get(view) === timers) this.runPass(view, 'open');
+        if (stopped || !this.kicks || this.kicks.get(view) !== timers) return;
+        const report = view.__cafReport;
+        // Stop as soon as a pass found every text node measurable: there is
+        // nothing left to wait for.
+        if (index > 0 && report && report.attempts > 0 && report.unmeasurable === 0) {
+          stopped = true;
+          return;
+        }
+        this.runPass(view, 'open');
       }, delay)
     );
     this.kicks.set(view, timers);
+  }
+
+  /** A late render (or a lazily mounted canvas) still gets a pass. */
+  observe(view, state) {
+    if (state.observer || typeof MutationObserver === 'undefined') return;
+    const target = view.containerEl || (view.canvas && view.canvas.wrapperEl) || null;
+    if (!target) return;
+    const plugin = this;
+    try {
+      const observer = new MutationObserver(() => {
+        if (!view.__cafApplying) plugin.schedule(view, 800);
+      });
+      observer.observe(target, { childList: true, subtree: true });
+      state.observer = observer;
+      state.restores.push(() => observer.disconnect());
+    } catch (e) {
+      /* no observer available */
+    }
   }
 
   schedule(view, delay) {
@@ -969,8 +1005,13 @@ class CanvasAutoFitPlugin extends Plugin {
         if (size) {
           sizes.set(raw.id, size);
           measurable += 1;
+          if (diag) {
+            diag.measuredOnAttempt = report.attempts;
+            diag.measured = true;
+          }
         }
       }
+      report.unmeasurable = selected.length - measurable;
       if (report.firstMeasurableMs === null && measurable > 0) {
         report.firstMeasurableMs = Date.now() - (view.__cafKickAt || startedAt);
       }
@@ -1131,6 +1172,8 @@ module.exports.__test = {
   isEligible: isEligible,
   findOverlaps: findOverlaps,
   formatReport: formatReport,
+  RETRY_DELAYS: RETRY_DELAYS,
+  cumulativeRetryTimes: cumulativeRetryTimes,
   snapshotOf: snapshotOf,
   restorePlan: restorePlan,
   chooseWidth: chooseWidth,

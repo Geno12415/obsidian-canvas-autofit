@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.8
+
+- Fix: the "already fitted" record no longer skips measurement. Every text and
+  note node is measured on every pass, and a node is only left alone when its
+  own measurement says nothing overflows. This is why nodes with clipped text
+  kept reporting "text unchanged" and were never fixed.
+- Fix: measurement now waits for the text to exist. Retries at 0.1, 0.3, 0.6,
+  1, 1.5, 2.5, 4 and 6 seconds, stopping at the first pass where every text node
+  is measurable, plus a pass whenever the canvas DOM changes, so a canvas that
+  renders late (a phone taking about a second) is still fitted.
+- The report now says, per node, on which attempt it was measured.
+- Overflow under 4px counts as fitting, so rounding cannot add padding twice.
+
 ## 1.0.7
 
 - Fix: the commands were registered with a checkCallback that said no when no
