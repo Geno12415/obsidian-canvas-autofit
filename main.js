@@ -1,0 +1,649 @@
+/*
+ * Canvas Auto-Fit — an Obsidian plugin.
+ *
+ * Idea and original behaviour (auto-resizing a canvas node to its text) come from
+ * Quorafind/Obsidian-Node-Auto-Resize by Boninall. That project ships no LICENSE
+ * file (its package.json only says "MIT" in a metadata field), so no code is
+ * reused here; this is an independent implementation.
+ *
+ * This plugin adds: automatic application on every canvas (no command needed),
+ * row symmetry, recursive group growth, grow-only sizing, and one-step undo.
+ */
+'use strict';
+
+const { Plugin, PluginSettingTab, Setting } = require('obsidian');
+
+const DEFAULTS = {
+  enabled: true,
+  symmetry: true,
+  maxWidth: 640,
+  contentPadding: 24,
+  groupPadding: 24,
+  gap: 24,
+  widen: true,
+};
+
+/* ------------------------------------------------------------------ *
+ * Pure geometry. No Obsidian, no DOM: everything here is unit tested.
+ * A "box" is {x, y, width, height}. A canvas data object is
+ * {nodes: [...], edges: [...]} as stored in a .canvas file.
+ * ------------------------------------------------------------------ */
+
+function round(n) {
+  return Math.round(n);
+}
+
+function cloneBox(n) {
+  return { id: n.id, type: n.type, file: n.file, x: n.x, y: n.y, width: n.width, height: n.height };
+}
+
+function isGroup(n) {
+  return n.type === 'group';
+}
+
+function isEligible(n) {
+  if (!n || isGroup(n)) return false;
+  if (n.type === 'text') return true;
+  if (n.type === 'file' && typeof n.file === 'string') return /\.md$/i.test(n.file);
+  return false;
+}
+
+function area(r) {
+  return Math.max(0, r.width) * Math.max(0, r.height);
+}
+
+function centerOf(r) {
+  return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+}
+
+function containsPoint(r, p) {
+  return p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height;
+}
+
+function overlapArea(a, b) {
+  const w = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h : 0;
+}
+
+function rectContains(outer, inner) {
+  return (
+    inner.x >= outer.x &&
+    inner.y >= outer.y &&
+    inner.x + inner.width <= outer.x + outer.width &&
+    inner.y + inner.height <= outer.y + outer.height
+  );
+}
+
+function verticalOverlap(a, b) {
+  return Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+}
+
+/**
+ * Parent of every node. A text or note node belongs to the smallest group whose
+ * rectangle holds its centre (Obsidian's own rule). A group belongs to the
+ * smallest group whose rectangle holds the whole of it, which keeps nested
+ * groups from claiming each other.
+ */
+function computeParents(nodes, seed) {
+  const groups = nodes.filter(isGroup);
+  const byId = new Map(groups.map((g) => [g.id, g]));
+  const parent = new Map();
+  for (const n of nodes) {
+    let best = null;
+    for (const g of groups) {
+      if (g.id === n.id) continue;
+      const holds = isGroup(n) ? rectContains(g, n) : containsPoint(g, centerOf(n));
+      if (!holds) continue;
+      if (!best || area(g) < area(best)) best = g;
+    }
+    // A node that outgrew its group still belongs to it: the group has to grow
+    // around it rather than let it stick out.
+    if (!best && seed && seed.get(n.id)) {
+      const home = byId.get(seed.get(n.id));
+      if (home && overlapArea(home, n) > area(n) * 0.15) best = home;
+    }
+    parent.set(n.id, best ? best.id : null);
+  }
+  return parent;
+}
+
+function bucketByParent(nodes, parent) {
+  const buckets = new Map();
+  for (const n of nodes) {
+    const p = parent.get(n.id) || null;
+    if (!buckets.has(p)) buckets.set(p, []);
+    buckets.get(p).push(n);
+  }
+  return buckets;
+}
+
+/**
+ * Rows inside one bucket: nodes whose vertical ranges overlap by at least half
+ * of the shorter one sit in the same horizontal row. Returns arrays of nodes.
+ */
+function detectRows(bucket) {
+  const seen = new Set();
+  const rows = [];
+  const linked = (a, b) => {
+    const ov = verticalOverlap(a, b);
+    const shorter = Math.min(a.height, b.height);
+    return ov >= shorter * 0.5;
+  };
+  for (const n of bucket) {
+    if (seen.has(n.id)) continue;
+    const row = [n];
+    seen.add(n.id);
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const m of bucket) {
+        if (seen.has(m.id)) continue;
+        if (row.some((r) => linked(r, m))) {
+          row.push(m);
+          seen.add(m.id);
+          grew = true;
+        }
+      }
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+/**
+ * Symmetry: every node in a row takes the row's height and the row's top, so
+ * the row reads as one even band. Heights only grow, never shrink.
+ */
+function applySymmetry(bucket) {
+  let touched = false;
+  for (const row of detectRows(bucket)) {
+    if (row.length < 2) continue;
+    const top = Math.min(...row.map((n) => n.y));
+    const height = Math.max(...row.map((n) => n.height));
+    for (const n of row) {
+      const alignedY = Math.abs(n.y - top) <= 8 ? top : n.y;
+      const grownH = Math.max(n.height, height);
+      if (n.y !== alignedY || n.height !== grownH) {
+        n.y = alignedY;
+        n.height = grownH;
+        touched = true;
+      }
+    }
+  }
+  return touched;
+}
+
+/**
+ * Push siblings apart until nothing overlaps. The smaller penetration decides
+ * the axis, and the node further along that axis moves, so the result is
+ * deterministic and only ever grows the spread outwards.
+ */
+function resolveOverlaps(bucket, gap) {
+  const list = bucket.slice().sort((a, b) => a.y - b.y || a.x - b.x || (a.id < b.id ? -1 : 1));
+  let moved = false;
+  for (let iter = 0; iter < 60; iter++) {
+    let any = false;
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const a = list[i];
+        const b = list[j];
+        const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) + gap;
+        const overlapY = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) + gap;
+        if (overlapX <= 0 || overlapY <= 0) continue;
+        if (overlapX <= overlapY) {
+          if (a.x <= b.x) b.x = round(b.x + overlapX);
+          else a.x = round(a.x + overlapX);
+        } else {
+          if (a.y <= b.y) b.y = round(b.y + overlapY);
+          else a.y = round(a.y + overlapY);
+        }
+        any = true;
+        moved = true;
+      }
+    }
+    if (!any) break;
+  }
+  return moved;
+}
+
+/**
+ * Every group grows to contain its direct children plus a margin, deepest group
+ * first. Groups only grow: a group the user sized by hand keeps its size.
+ */
+function growGroups(nodes, groupPadding, parentMap) {
+  const groups = nodes.filter(isGroup).sort((a, b) => area(a) - area(b));
+  const parent = parentMap || computeParents(nodes);
+  let touched = false;
+  for (const g of groups) {
+    const kids = nodes.filter((n) => n.id !== g.id && parent.get(n.id) === g.id);
+    if (kids.length === 0) continue;
+    const minX = Math.min(...kids.map((k) => k.x)) - groupPadding;
+    const minY = Math.min(...kids.map((k) => k.y)) - groupPadding;
+    const maxX = Math.max(...kids.map((k) => k.x + k.width)) + groupPadding;
+    const maxY = Math.max(...kids.map((k) => k.y + k.height)) + groupPadding;
+    const left = Math.min(g.x, minX);
+    const top = Math.min(g.y, minY);
+    const right = Math.max(g.x + g.width, maxX);
+    const bottom = Math.max(g.y + g.height, maxY);
+    if (left !== g.x || top !== g.y || right - left !== g.width || bottom - top !== g.height) {
+      g.x = round(left);
+      g.y = round(top);
+      g.width = round(right - left);
+      g.height = round(bottom - top);
+      touched = true;
+    }
+  }
+  return touched;
+}
+
+/**
+ * The whole pass, as a pure function.
+ *
+ * data    - canvas data ({nodes: [...], edges: [...]}); never mutated
+ * opts.desired(node) -> {width, height} | null   size the node needs to fit its
+ *          content; only ever used to grow
+ * opts.symmetry, opts.gap, opts.groupPadding
+ *
+ * Returns {changed, changes: [{id, x, y, width, height}], nodes}. When nothing
+ * needs to change, `changes` is empty and the caller must not write anything.
+ */
+function planFit(data, opts) {
+  const o = Object.assign({}, DEFAULTS, opts || {});
+  const source = (data && Array.isArray(data.nodes)) ? data.nodes : [];
+  const nodes = source.filter((n) => n && typeof n.id === 'string').map(cloneBox);
+  const before = new Map(nodes.map((n) => [n.id, Object.assign({}, n)]));
+  // Membership is decided once, from the canvas as it was, so a node that grows
+  // past its group's edge stays in that group instead of falling out of it.
+  const parents = computeParents(nodes);
+  const base = parents;
+
+  if (typeof o.desired === 'function') {
+    for (const n of nodes) {
+      if (!isEligible(n)) continue;
+      let need = null;
+      try {
+        need = o.desired(n);
+      } catch (e) {
+        need = null;
+      }
+      if (!need) continue;
+      const w = Number(need.width);
+      const h = Number(need.height);
+      if (isFinite(w) && w > n.width) n.width = round(w);
+      if (isFinite(h) && h > n.height) n.height = round(h);
+    }
+  }
+
+  const leaves = nodes.filter((n) => !isGroup(n));
+  let touched = true;
+  let guard = 0;
+  while (touched && guard++ < 20) {
+    touched = false;
+    if (o.symmetry) {
+      for (const bucket of bucketByParent(nodes, computeParents(nodes, base)).values()) {
+        const stretchable = bucket.filter(isEligible);
+        if (stretchable.length > 1) touched = applySymmetry(stretchable) || touched;
+      }
+    }
+    // Groups are containers, not obstacles: what must never overlap is the
+    // nodes themselves, whatever group they sit in.
+    touched = resolveOverlaps(leaves, o.gap) || touched;
+    // Membership is re-read after each move, so a node that ends up sitting in
+    // another group is adopted by it, and the next run agrees with this one.
+    touched = growGroups(nodes, o.groupPadding, computeParents(nodes, base)) || touched;
+  }
+
+  const changes = [];
+  for (const n of nodes) {
+    const old = before.get(n.id);
+    if (!old) continue;
+    if (n.width < 1 || n.height < 1) continue;
+    if (n.x !== old.x || n.y !== old.y || n.width !== old.width || n.height !== old.height) {
+      changes.push({ id: n.id, x: n.x, y: n.y, width: n.width, height: n.height });
+    }
+  }
+  return { changed: changes.length > 0, changes: changes, nodes: nodes };
+}
+
+/* ------------------------------------------------------------------ *
+ * DOM measurement. Only ever reads sizes; never touches text.
+ * ------------------------------------------------------------------ */
+
+function canvasNodeEl(node) {
+  return node && (node.nodeEl || node.el || node.containerEl) || null;
+}
+
+function contentBoxOf(el) {
+  return el.querySelector('.canvas-node-content') || el;
+}
+
+const CONTENT_SELECTORS = [
+  '.markdown-preview-sizer',
+  '.markdown-preview-view',
+  '.markdown-embed-content',
+  '.cm-scroller',
+  '.cm-content',
+];
+
+/**
+ * How tall the node's content actually is, in canvas units. Returns null when
+ * the node is not rendered yet (so the caller just leaves it alone).
+ */
+function measureContent(node, padding) {
+  const el = canvasNodeEl(node);
+  if (!el || !node.width) return null;
+  const content = contentBoxOf(el);
+  if (!content || !content.clientHeight) return null;
+  const parts = [content];
+  for (const sel of CONTENT_SELECTORS) {
+    const found = content.querySelector(sel);
+    if (found) parts.push(found);
+  }
+  let tallest = 0;
+  for (const part of parts) tallest = Math.max(tallest, part.scrollHeight || 0);
+  const chrome = Math.max(0, node.height - content.clientHeight);
+  const height = Math.ceil(tallest + chrome + padding);
+  if (!isFinite(height) || height <= 0) return null;
+  return { height: height, overflows: tallest > content.clientHeight + 2 };
+}
+
+function nextFrame(win) {
+  return new Promise((resolve) => {
+    if (win && typeof win.requestAnimationFrame === 'function') win.requestAnimationFrame(() => resolve());
+    else setTimeout(resolve, 16);
+  });
+}
+
+/** One canvas change should cost one undo. Best effort against internals. */
+function pushHistory(canvas) {
+  try {
+    const hook = canvas && canvas.requestPushHistory;
+    if (hook && typeof hook.run === 'function') {
+      hook.run();
+      return true;
+    }
+    if (typeof hook === 'function') {
+      hook.call(canvas);
+      return true;
+    }
+    if (canvas && canvas.history && typeof canvas.history.push === 'function') {
+      canvas.history.push(canvas.getData());
+      return true;
+    }
+  } catch (e) {
+    /* older/newer Obsidian: leave the canvas alone */
+  }
+  return false;
+}
+
+function applyChanges(canvas, changes) {
+  let applied = 0;
+  for (const box of changes) {
+    const node = canvas.nodes && canvas.nodes.get ? canvas.nodes.get(box.id) : null;
+    if (!node) continue;
+    try {
+      if (typeof node.moveAndResize === 'function') node.moveAndResize(box);
+      else {
+        if (typeof node.moveTo === 'function') node.moveTo({ x: box.x, y: box.y });
+        if (typeof node.resize === 'function') node.resize({ width: box.width, height: box.height });
+      }
+      applied++;
+    } catch (e) {
+      /* skip a node that refuses the change rather than break the pass */
+    }
+  }
+  return applied;
+}
+
+/* ------------------------------------------------------------------ *
+ * The plugin.
+ * ------------------------------------------------------------------ */
+
+class CanvasAutoFitPlugin extends Plugin {
+  async onload() {
+    await this.loadSettings();
+    this.addSettingTab(new CanvasAutoFitSettingTab(this.app, this));
+    this.states = new Map();
+    this.timers = new Map();
+
+    this.app.workspace.onLayoutReady(() => this.attachAll());
+    this.registerEvent(this.app.workspace.on('layout-change', () => this.attachAll()));
+    this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.attachAll()));
+
+    this.addCommand({
+      id: 'run-now',
+      name: 'Run auto-fit on the active canvas now',
+      checkCallback: (checking) => {
+        const view = this.activeCanvasView();
+        if (!view) return false;
+        if (!checking) this.runPass(view);
+        return true;
+      },
+    });
+  }
+
+  onunload() {
+    for (const state of this.states.values()) state.restore();
+    this.states.clear();
+    for (const t of this.timers.values()) clearTimeout(t);
+    this.timers.clear();
+  }
+
+  activeCanvasView() {
+    const leaf = this.app.workspace.activeLeaf;
+    const view = leaf && leaf.view;
+    return view && view.getViewType && view.getViewType() === 'canvas' ? view : null;
+  }
+
+  canvasViews() {
+    return this.app.workspace
+      .getLeavesOfType('canvas')
+      .map((leaf) => leaf.view)
+      .filter((view) => view && view.canvas);
+  }
+
+  attachAll() {
+    for (const view of this.canvasViews()) this.attach(view);
+  }
+
+  /** Wrap the canvas's own save/load calls so every change re-fits. */
+  attach(view) {
+    const canvas = view && view.canvas;
+    if (!canvas || this.states.has(view)) return;
+    const state = { view: view, restores: [] };
+    const wrap = (key) => {
+      const original = canvas[key];
+      if (typeof original !== 'function') return;
+      const plugin = this;
+      const wrapper = function (...args) {
+        const result = original.apply(this, args);
+        plugin.schedule(view);
+        return result;
+      };
+      try {
+        canvas[key] = wrapper;
+        state.restores.push(() => {
+          if (canvas[key] === wrapper) canvas[key] = original;
+        });
+      } catch (e) {
+        /* frozen object: the open/layout triggers still cover us */
+      }
+    };
+    wrap('requestSave');
+    wrap('importData');
+    this.states.set(view, state);
+    this.schedule(view, 250);
+  }
+
+  schedule(view, delay) {
+    if (!view || !view.canvas) return;
+    const previous = this.timers.get(view);
+    if (previous) clearTimeout(previous);
+    const timer = setTimeout(() => {
+      this.timers.delete(view);
+      this.runPass(view);
+    }, typeof delay === 'number' ? delay : 500);
+    this.timers.set(view, timer);
+  }
+
+  async loadSettings() {
+    this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
+    this.attachAll();
+    for (const view of this.canvasViews()) this.schedule(view, 50);
+  }
+
+  /** Desired size for one rendered node: grow to fit, then widen if very tall. */
+  async desiredSize(node) {
+    const padding = this.settings.contentPadding;
+    const maxWidth = Math.max(120, Number(this.settings.maxWidth) || DEFAULTS.maxWidth);
+    const first = measureContent(node, padding);
+    if (!first) return null;
+    let width = node.width;
+    let height = Math.max(node.height, first.height);
+    if (this.settings.widen && first.overflows) {
+      const win = node.nodeEl && node.nodeEl.ownerDocument && node.nodeEl.ownerDocument.defaultView;
+      for (let step = 0; step < 4 && height > width * 1.4 && width < maxWidth; step++) {
+        width = Math.min(maxWidth, Math.round(width * 1.25) + 16);
+        try {
+          if (typeof node.resize === 'function') node.resize({ width: width, height: Math.max(height, node.height) });
+        } catch (e) {
+          break;
+        }
+        await nextFrame(win);
+        const again = measureContent(node, padding);
+        if (!again) break;
+        height = Math.max(height, again.height);
+        if (!again.overflows) break;
+      }
+    }
+    return { width: width, height: height };
+  }
+
+  async runPass(view) {
+    if (!this.settings.enabled) return;
+    const canvas = view && view.canvas;
+    if (!canvas || !canvas.nodes || typeof canvas.getData !== 'function') return;
+    if (view.__cafApplying) return;
+    view.__cafApplying = true;
+    try {
+      const data = canvas.getData();
+      if (!data || !Array.isArray(data.nodes)) return;
+      const sizes = new Map();
+      for (const raw of data.nodes) {
+        if (!isEligible(raw)) continue;
+        const node = canvas.nodes.get(raw.id);
+        if (!node) continue;
+        const size = await this.desiredSize(node);
+        if (size) sizes.set(raw.id, size);
+      }
+      const plan = planFit(data, {
+        symmetry: !!this.settings.symmetry,
+        gap: Number(this.settings.gap) || DEFAULTS.gap,
+        groupPadding: Number(this.settings.groupPadding) || DEFAULTS.groupPadding,
+        desired: (n) => sizes.get(n.id) || null,
+      });
+      if (!plan.changed) return;
+      const applied = applyChanges(canvas, plan.changes);
+      if (applied > 0) {
+        if (typeof canvas.requestSave === 'function') canvas.requestSave();
+        pushHistory(canvas);
+      }
+    } catch (e) {
+      console.error('Canvas Auto-Fit: pass failed', e);
+    } finally {
+      setTimeout(() => {
+        view.__cafApplying = false;
+      }, 80);
+    }
+  }
+}
+
+class CanvasAutoFitSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+
+    new Setting(containerEl)
+      .setName('Auto-fit canvas nodes')
+      .setDesc('Keep every text and note node big enough for its text, and keep nodes from overlapping. Runs by itself whenever a canvas opens and after each edit.')
+      .addToggle((t) =>
+        t.setValue(!!this.plugin.settings.enabled).onChange(async (v) => {
+          this.plugin.settings.enabled = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('Row symmetry')
+      .setDesc('Nodes in the same row all take the height of the tallest one, so the row reads even. Turn this off and each node keeps its own content height.')
+      .addToggle((t) =>
+        t.setValue(!!this.plugin.settings.symmetry).onChange(async (v) => {
+          this.plugin.settings.symmetry = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('Widest a node may grow')
+      .setDesc('Long text gets wider up to this width, then keeps growing taller. In pixels.')
+      .addText((t) =>
+        t.setValue(String(this.plugin.settings.maxWidth)).onChange(async (v) => {
+          const n = parseInt(v, 10);
+          if (isFinite(n) && n >= 120) {
+            this.plugin.settings.maxWidth = n;
+            await this.plugin.saveSettings();
+          }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('Space between nodes')
+      .setDesc('Gap left between nodes when one grows into another. In pixels.')
+      .addText((t) =>
+        t.setValue(String(this.plugin.settings.gap)).onChange(async (v) => {
+          const n = parseInt(v, 10);
+          if (isFinite(n) && n >= 0) {
+            this.plugin.settings.gap = n;
+            await this.plugin.saveSettings();
+          }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('Margin inside groups')
+      .setDesc('How much room a group keeps around the nodes inside it. In pixels.')
+      .addText((t) =>
+        t.setValue(String(this.plugin.settings.groupPadding)).onChange(async (v) => {
+          const n = parseInt(v, 10);
+          if (isFinite(n) && n >= 0) {
+            this.plugin.settings.groupPadding = n;
+            await this.plugin.saveSettings();
+          }
+        })
+      );
+  }
+}
+
+module.exports = CanvasAutoFitPlugin;
+module.exports.__test = {
+  planFit: planFit,
+  detectRows: detectRows,
+  computeParents: computeParents,
+  applySymmetry: applySymmetry,
+  resolveOverlaps: resolveOverlaps,
+  growGroups: growGroups,
+  isEligible: isEligible,
+  applyChanges: applyChanges,
+  pushHistory: pushHistory,
+  DEFAULTS: DEFAULTS,
+};
