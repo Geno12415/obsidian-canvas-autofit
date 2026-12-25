@@ -208,7 +208,46 @@ function growHeight(nodes, n, height, c) {
 async function plan(original, needAt, cfg) {
   const c = Object.assign({}, CFG, cfg);
   const nodes = original.map((n) => Object.assign({}, n));
-  const report = { capped: new Set(), unmeasured: new Set(), wide: new Set(), rows: [], passes: 0 };
+  const report = { capped: new Set(), unmeasured: new Set(), wide: new Set(), groupHeld: new Set(), rows: [], passes: 0 };
+
+  // which group a note belongs to, decided from the layout as it was before the pass
+  const groupIds = new Map();
+  {
+    const groups = nodes.filter((n) => n.type === 'group');
+    for (const n of nodes) {
+      if (n.type === 'group') continue;
+      const gid = parentGroupOf(n, groups);
+      if (gid) groupIds.set(n.id, gid);
+    }
+  }
+  const byId = () => {
+    const m = new Map();
+    for (const n of nodes) m.set(n.id, n);
+    return m;
+  };
+
+  // a group always contains its notes: grow it (never shrink) around them
+  const headroom = (n) => (n.type === 'file' || n.type === 'group' ? Math.max(c.groupPad, c.header) : c.groupPad);
+
+  const containInGroup = (n) => {
+    const gid = groupIds.get(n.id);
+    if (!gid) return null;
+    const g = byId().get(gid);
+    if (!g) return null;
+    const pad = c.groupPad;
+    if (n.x < g.x + pad) {
+      const left = n.x - pad;
+      g.width += g.x - left;
+      g.x = left;
+    }
+    const over = n.x + n.width + pad - (g.x + g.width);
+    if (over > 0) g.width += over;
+    const top = n.y - headroom(n); // a file or group node's label is drawn above it
+    if (top < g.y) { g.height += g.y - top; g.y = top; }
+    const below = n.y + n.height - (g.y + g.height);
+    if (below > 0) g.height += below;
+    return g;
+  };
 
   const sweep = async (record) => {
     const order = nodes.filter(isNoteNode)
@@ -238,7 +277,18 @@ async function plan(original, needAt, cfg) {
         continue;
       }
       const free = roomRight(nodes, n, c);
-      const limit = Math.max(n.width, Math.min(c.maxWidth, n.width + free));
+      let limit = Math.max(n.width, Math.min(c.maxWidth, n.width + free));
+      // a note never grows past its group: the width stops at the group's inner edge
+      // and the text takes the height instead
+      let heldByGroup = false;
+      const group = containInGroup(n);
+      if (group) {
+        const inner = group.x + group.width - c.groupPad - n.x;
+        if (inner <= limit + 0.5) { // the group's edge is what stops the width
+          limit = Math.max(n.width, Math.min(limit, inner));
+          heldByGroup = true;
+        }
+      }
       const cands = new Set();
       for (const w of [n.width, n.width * 1.25, n.width * 1.5]) cands.add(Math.ceil(Math.min(w, limit)));
       // a token that cannot wrap (a URL, a file name) needs a width that fits it:
@@ -262,12 +312,18 @@ async function plan(original, needAt, cfg) {
         if (!best || lexLess(score, best.score)) best = { w: w, height: height, score: score, over: m.overflowX };
       }
       if (!best) continue;
+      if (heldByGroup) {
+        report.groupHeld.add(n.id);
+        if (row) row.heldByGroup = true;
+      }
       if (best.over > c.tol) report.wide.add(n.id);
       if (best.height > c.maxHeight) report.capped.add(n.id);
       n.width = best.w;
       if (row) {
         row.required = { width: best.w, height: Math.min(best.height, c.maxHeight) };
-        row.step = best.score[1] > 0 ? 'strip (pushed everything below)'
+        row.step = heldByGroup
+          ? (best.w > startW ? 'widened to the group edge, then grew down' : 'held by its group, grew down instead')
+          : best.score[1] > 0 ? 'strip (pushed everything below)'
           : (best.w > startW ? 'widened into free space' : 'grew into free space below');
       }
       growHeight(nodes, n, Math.max(n.height, Math.min(best.height, c.maxHeight)), c);
@@ -278,6 +334,7 @@ async function plan(original, needAt, cfg) {
     const snapshot = nodes.map((n) => [n.x, n.y, n.width, n.height].join(','));
     await sweep(iter === 0);
     if (c.symmetry) applySymmetry(nodes, c, original);
+    fitGroups(nodes, c, groupIds);
     report.passes = iter + 1;
     if (nodes.every((n, i) => [n.x, n.y, n.width, n.height].join(',') === snapshot[i])) break;
   }
@@ -291,9 +348,35 @@ async function plan(original, needAt, cfg) {
     if (after) row.to = { width: after.width, height: after.height, x: after.x, y: after.y };
   }
   report.capped = Array.from(report.capped);
+  report.groupHeld = Array.from(report.groupHeld);
   report.wide = Array.from(report.wide);
   report.unmeasured = Array.from(report.unmeasured);
   return { changes: changes, nodes: nodes, report: report };
+}
+
+// Every group ends up containing the notes that belong to it, plus the margin.
+// Grow only: a group the user sized by hand never shrinks. Innermost first, so a
+// nested group is already the right size when its parent is measured.
+function fitGroups(nodes, cfg, groupIds) {
+  const c = Object.assign({}, CFG, cfg);
+  const groups = nodes.filter((n) => n.type === 'group');
+  if (!groups.length) return;
+  const byId = new Map();
+  for (const n of nodes) byId.set(n.id, n);
+  const owners = groupIds || new Map();
+  const sorted = groups.slice().sort((a, b) => a.width * a.height - b.width * b.height);
+  for (const g of sorted) {
+    let left = g.x, top = g.y, right = g.x + g.width, bottom = g.y + g.height;
+    for (const n of nodes) {
+      if (n.id === g.id) continue;
+      if (owners.get(n.id) !== g.id) continue;
+      left = Math.min(left, n.x - c.groupPad);
+      top = Math.min(top, n.y - (n.type === 'file' || n.type === 'group' ? Math.max(c.groupPad, c.header) : c.groupPad));
+      right = Math.max(right, n.x + n.width + c.groupPad);
+      bottom = Math.max(bottom, n.y + n.height + c.groupPad);
+    }
+    g.x = left; g.y = top; g.width = right - left; g.height = bottom - top;
+  }
 }
 
 function lexLess(a, b) {
@@ -899,6 +982,7 @@ function formatReport(report, status) {
   lines.push('summary: ' + rows.length + ' text/note nodes, ' + wrote + ' written, ' + (rows.length - wrote) + ' untouched');
   if (report.capped && report.capped.length) lines.push('hit the height cap: ' + report.capped.join(', '));
   if (report.wide && report.wide.length) lines.push('wider than the max width: ' + report.wide.join(', '));
+  if (report.groupHeld && report.groupHeld.length) lines.push('held inside their group (took height instead of width): ' + report.groupHeld.join(', '));
   if (report.unmeasured && report.unmeasured.length) lines.push('could not be measured: ' + report.unmeasured.join(', '));
   lines.push('pass: took ' + (report.ms || 0) + ' ms, ' + (report.passes || 1) + ' sweep(s)' +
     (report.replans ? ', re-measured ' + report.replans + ' time(s) because the canvas moved' : ''));
@@ -1139,6 +1223,7 @@ module.exports.__test = {
   formatReport: formatReport,
   centringSpace: centringSpace,
   stillAsPlanned: stillAsPlanned,
+  fitGroups: fitGroups,
   CFG: CFG,
   PluginClass: CanvasAutoFitPlugin,
 };

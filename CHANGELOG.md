@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.15
+
+- A node can no longer grow past its group. Its width stops at the group's inner
+  edge, its left edge and its label stay inside, and when the text needs more
+  width than the group allows the node takes the height instead - which is what
+  the group's own growth is for.
+- A node that already sticks out of its group (hand-made before the plugin ran)
+  pulls the group around itself instead of being shrunk: the group grows left,
+  right or up to take it in, and never shrinks.
+- Groups are fitted innermost first, so a nested group is the right size before
+  its parent is measured. A file or group node's label is drawn above its box, so
+  a group leaves header room above one.
+- The report names every node the group held back: "held inside their group (took
+  height instead of width): <ids>", and the per-node row says "held by its group,
+  grew down instead" or "widened to the group edge, then grew down".
+
 ## 1.0.14
 
 - A canvas that moves while it is being measured no longer cancels the fit. That
