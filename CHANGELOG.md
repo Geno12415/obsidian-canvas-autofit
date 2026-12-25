@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.14
+
+- A canvas that moves while it is being measured no longer cancels the fit. That
+  is normal on a phone - panning, zooming, a node settling - and it was throwing
+  away a whole 14-second measurement, so nothing was ever written. The pass now
+  plans again on the new state (twice at most) and then writes what it has.
+- Nodes the user moved or resized during the measurement keep their change: only
+  nodes that are still exactly as they were when they were planned are written.
+  The report says how many were left alone and how many times it re-measured.
+- The fit can no longer end with nothing written because the canvas moved.
+- Unchanged: the measurement (text block plus the centring space Obsidian keeps
+  above and below the text), the guard for a node being edited, the geometry, the
+  single write and save, and the undo.
+
 ## 1.0.13
 
 Fixes the under-measurement that let "already fits" be reported for nodes whose

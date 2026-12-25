@@ -355,6 +355,24 @@ function write(canvas, changes) {
   if (canvas.requestPushHistory && typeof canvas.requestPushHistory.run === 'function') canvas.requestPushHistory.run();
 }
 
+// A planned change is only safe to write if that node is still exactly as it was
+// when the plan was made. Anything the user touched in the meantime keeps their
+// version; the next pass will look at it again.
+function stillAsPlanned(changes, planned, current) {
+  const byId = (arr) => {
+    const m = new Map();
+    for (const n of arr || []) m.set(n.id, n);
+    return m;
+  };
+  const was = byId(planned);
+  const now = byId(current);
+  return (changes || []).filter((b) => {
+    const a = was.get(b.id);
+    const c = now.get(b.id);
+    return !!a && !!c && a.x === c.x && a.y === c.y && a.width === c.width && a.height === c.height;
+  });
+}
+
 async function runPass(env, view, cfg, why) {
   const note = typeof why === 'function' ? why : () => {};
   const canvas = view.canvas;
@@ -381,7 +399,7 @@ async function runPass(env, view, cfg, why) {
     return 'auto';
   };
 
-  const result = await plan(before, async (n, width) => {
+  const needAt = async (n, width) => {
     const src = await sourceOf(env, n);
     if (!src) return false; // not a note: ignore
     const key = n.id + ':' + width + ':' + n.height;
@@ -389,16 +407,36 @@ async function runPass(env, view, cfg, why) {
       memo.set(key, await measure(env, view, src.markdown, src.path, width, { currentHeight: n.height, dir: dirOf(n.id) }));
     }
     return memo.get(key);
-  }, Object.assign({}, cfg, { skip: editing }));
-  // the user may have moved something while we were measuring
-  if (JSON.stringify(canvas.getData().nodes) !== JSON.stringify(before)) return note('the canvas changed while it was being measured');
-  write(canvas, result.changes);
+  };
+  const planCfg = Object.assign({}, cfg, { skip: editing });
+
+  // A canvas that moves while it is being measured is normal on a phone (panning,
+  // zooming, a node settling). It is never a reason to throw the pass away: plan
+  // again on the new state a couple of times, then write what we have.
+  let base = before;
+  let result = await plan(base, needAt, planCfg);
+  let replans = 0;
+  while (replans < 2) {
+    const now = canvas.getData().nodes;
+    if (JSON.stringify(now) === JSON.stringify(base)) break;
+    replans += 1;
+    base = now;
+    result = await plan(base, needAt, planCfg);
+  }
+
+  // Write only the nodes that are still exactly as they were when we planned them,
+  // so a node the user moved or resized in the meantime keeps their change.
+  const safe = stillAsPlanned(result.changes, base, canvas.getData().nodes);
+  write(canvas, safe);
+
   result.report.ms = Date.now() - startedAt;
   result.report.editing = editing;
+  result.report.replans = replans;
+  result.report.movedAway = result.changes.length - safe.length;
   result.report.undo = {
     path: view.file && view.file.path,
-    nodes: result.changes.map((b) => {
-      const o = before.find((n) => n.id === b.id);
+    nodes: safe.map((b) => {
+      const o = base.find((n) => n.id === b.id);
       return { id: b.id, x: o.x, y: o.y, width: o.width, height: o.height };
     }),
   };
@@ -862,7 +900,9 @@ function formatReport(report, status) {
   if (report.capped && report.capped.length) lines.push('hit the height cap: ' + report.capped.join(', '));
   if (report.wide && report.wide.length) lines.push('wider than the max width: ' + report.wide.join(', '));
   if (report.unmeasured && report.unmeasured.length) lines.push('could not be measured: ' + report.unmeasured.join(', '));
-  lines.push('pass: took ' + (report.ms || 0) + ' ms, ' + (report.passes || 1) + ' sweep(s)');
+  lines.push('pass: took ' + (report.ms || 0) + ' ms, ' + (report.passes || 1) + ' sweep(s)' +
+    (report.replans ? ', re-measured ' + report.replans + ' time(s) because the canvas moved' : ''));
+  if (report.movedAway) lines.push('left ' + report.movedAway + ' node(s) alone because they changed while measuring');
   lines.push('');
   for (const row of rows) {
     const req = row.required ? row.required.width + 'x' + row.required.height : '-';
@@ -1098,6 +1138,7 @@ module.exports.__test = {
   siblingRows: siblingRows,
   formatReport: formatReport,
   centringSpace: centringSpace,
+  stillAsPlanned: stillAsPlanned,
   CFG: CFG,
   PluginClass: CanvasAutoFitPlugin,
 };
