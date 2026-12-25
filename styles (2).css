@@ -1,0 +1,13 @@
+/*
+ * Canvas Auto-Fit.
+ * Long unbreakable runs (file names, URLs, code tokens) are allowed to wrap
+ * instead of running past the node edge and being clipped. Nothing else is
+ * styled; the plugin never changes a node's text or a note's contents.
+ */
+.canvas-node-content .markdown-preview-view,
+.canvas-node-content .markdown-rendered,
+.canvas-node-content .markdown-preview-sizer,
+.canvas-node-content .cm-content {
+  overflow-wrap: break-word;
+  word-break: normal;
+}

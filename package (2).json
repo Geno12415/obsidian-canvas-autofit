@@ -1,0 +1,11 @@
+{
+  "name": "canvas-auto-fit",
+  "version": "1.0.4",
+  "description": "Obsidian canvas plugin: auto-fit node size to content, even rows, groups that contain their children.",
+  "main": "main.js",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {}
+}
