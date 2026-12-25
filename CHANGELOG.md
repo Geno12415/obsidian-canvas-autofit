@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.7
+
+- Fix: the commands were registered with a checkCallback that said no when no
+  canvas was ready, and Obsidian hides a command from the palette in that case,
+  so "Show last auto-fit report" was invisible. All three commands now register
+  with a plain callback and always appear.
+- "Show last auto-fit report" says so plainly when nothing has run yet instead
+  of disappearing.
+- "Undo last auto-fit on this canvas" says when there is nothing to undo.
+- Still a diagnostic build: fitting behaviour is unchanged from 1.0.5.
+
 ## 1.0.6
 
 Diagnostic build. No behaviour change: nothing about fitting, widening or

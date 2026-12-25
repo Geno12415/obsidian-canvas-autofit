@@ -658,39 +658,50 @@ class CanvasAutoFitPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.attachAll()));
     this.registerEvent(this.app.workspace.on('file-open', () => this.attachAll()));
 
+    // Registered unconditionally, and with a plain callback: Obsidian hides a
+    // command from the palette whenever a checkCallback says no, which would
+    // make a diagnostic command invisible exactly when it is needed.
     this.addCommand({
       id: 'show-report',
       name: 'Show last auto-fit report',
-      checkCallback: (checking) => {
-        const view = this.activeCanvasView() || this.lastReportView;
-        if (!view || !view.__cafReport) return false;
-        if (!checking) {
-          const data = view.canvas && typeof view.canvas.getData === 'function' ? view.canvas.getData() : null;
-          new ReportModal(this.app, formatReport(view.__cafReport, data)).open();
+      callback: () => {
+        const view = this.anyCanvasView();
+        const report = view && view.__cafReport;
+        const data = view && view.canvas && typeof view.canvas.getData === 'function' ? view.canvas.getData() : null;
+        if (!report) {
+          new ReportModal(
+            this.app,
+            'No auto-fit has run in this session yet, so there is nothing to report.\n\n' +
+              'Open a canvas, wait a few seconds, then run this command again.'
+          ).open();
+          return;
         }
-        return true;
+        new ReportModal(this.app, formatReport(report, data)).open();
       },
     });
 
     this.addCommand({
       id: 'undo-last-fit',
       name: 'Undo last auto-fit on this canvas',
-      checkCallback: (checking) => {
-        const view = this.activeCanvasView();
-        if (!view || !this.lastFit || !this.lastFit.has(view)) return false;
-        if (!checking) this.undoLastFit(view);
-        return true;
+      callback: () => {
+        const view = this.anyCanvasView();
+        const done = view ? this.undoLastFit(view) : false;
+        if (!done) {
+          try {
+            new Notice('Canvas Auto-Fit: there is no fit to undo on this canvas.');
+          } catch (e) {
+            /* no notice available */
+          }
+        }
       },
     });
 
     this.addCommand({
       id: 'run-now',
       name: 'Run auto-fit on the active canvas now',
-      checkCallback: (checking) => {
-        const view = this.activeCanvasView();
-        if (!view) return false;
-        if (!checking) this.runPass(view);
-        return true;
+      callback: () => {
+        const view = this.anyCanvasView();
+        if (view) this.runPass(view, 'manual');
       },
     });
   }
@@ -721,6 +732,15 @@ class CanvasAutoFitPlugin extends Plugin {
     const state = this.fitted && this.fitted.get(view);
     if (state) state.clear();
     return true;
+  }
+
+  /** Any canvas view we can work with, preferring the active one. */
+  anyCanvasView() {
+    const active = this.activeCanvasView();
+    if (active) return active;
+    if (this.lastReportView && this.lastReportView.canvas) return this.lastReportView;
+    const views = this.canvasViews();
+    return views.length ? views[0] : null;
   }
 
   activeCanvasView() {
