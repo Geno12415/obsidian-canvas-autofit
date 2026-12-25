@@ -21,6 +21,7 @@ const DEFAULTS = {
   groupPadding: 24,
   gap: 24,
   widen: true,
+  maxHeight: 4000,
 };
 
 /* ------------------------------------------------------------------ *
@@ -46,6 +47,39 @@ function isEligible(n) {
   if (n.type === 'text') return true;
   if (n.type === 'file' && typeof n.file === 'string') return /\.md$/i.test(n.file);
   return false;
+}
+
+function textSignature(node) {
+  if (!node) return null;
+  if (node.type === 'text') return 't:' + String(node.text == null ? '' : node.text);
+  if (node.type === 'file') return 'f:' + String(node.file || '');
+  return null;
+}
+
+/**
+ * Nodes that still need measuring: the text changed since the last fit, or the
+ * node is smaller than what we last fitted it to. A node whose text is
+ * unchanged is never measured again, so it can never grow again.
+ */
+function selectForMeasure(data, state) {
+  const out = [];
+  for (const n of (data && data.nodes) || []) {
+    if (!isEligible(n)) continue;
+    const sig = textSignature(n);
+    const prev = state && state.get ? state.get(n.id) : null;
+    if (prev && prev.sig === sig && n.width >= prev.width && n.height >= prev.height) continue;
+    out.push(n);
+  }
+  return out;
+}
+
+function recordFit(state, node, size) {
+  if (!state || !node || !size) return;
+  state.set(node.id, {
+    sig: textSignature(node),
+    width: Math.max(node.width, size.width),
+    height: Math.max(node.height, size.height),
+  });
 }
 
 function area(r) {
@@ -270,8 +304,10 @@ function planFit(data, opts) {
       if (!need) continue;
       const w = Number(need.width);
       const h = Number(need.height);
-      if (isFinite(w) && w > n.width) n.width = round(w);
-      if (isFinite(h) && h > n.height) n.height = round(h);
+      const capW = Math.max(120, Number(o.maxWidth) || DEFAULTS.maxWidth);
+      const capH = Math.max(200, Number(o.maxHeight) || DEFAULTS.maxHeight);
+      if (isFinite(w) && w > n.width) n.width = Math.min(round(w), capW);
+      if (isFinite(h) && h > n.height) n.height = Math.min(round(h), capH);
     }
   }
 
@@ -330,7 +366,7 @@ const CONTENT_SELECTORS = [
  * How tall the node's content actually is, in canvas units. Returns null when
  * the node is not rendered yet (so the caller just leaves it alone).
  */
-function measureContent(node, padding) {
+function measureContent(node, padding, maxHeight) {
   const el = canvasNodeEl(node);
   if (!el || !node.width) return null;
   const content = contentBoxOf(el);
@@ -342,10 +378,13 @@ function measureContent(node, padding) {
   }
   let tallest = 0;
   for (const part of parts) tallest = Math.max(tallest, part.scrollHeight || 0);
-  const chrome = Math.max(0, node.height - content.clientHeight);
-  const height = Math.ceil(tallest + chrome + padding);
-  if (!isFinite(height) || height <= 0) return null;
-  return { height: height, overflows: tallest > content.clientHeight + 2 };
+  // Grow by the amount the text overflows, and by nothing else. A node whose
+  // text already fits returns null, so a second pass can never add to it.
+  const overflow = tallest - content.clientHeight;
+  if (!isFinite(overflow) || overflow <= 2) return null;
+  const height = Math.ceil(Math.min(node.height + overflow + padding, maxHeight));
+  if (!isFinite(height) || height <= node.height) return null;
+  return { height: height, overflow: overflow };
 }
 
 function nextFrame(win) {
@@ -458,7 +497,7 @@ class CanvasAutoFitPlugin extends Plugin {
       const plugin = this;
       const wrapper = function (...args) {
         const result = original.apply(this, args);
-        plugin.schedule(view);
+        if (!view.__cafApplying) plugin.schedule(view);
         return result;
       };
       try {
@@ -501,13 +540,14 @@ class CanvasAutoFitPlugin extends Plugin {
   async desiredSize(node) {
     const padding = this.settings.contentPadding;
     const maxWidth = Math.max(120, Number(this.settings.maxWidth) || DEFAULTS.maxWidth);
-    const first = measureContent(node, padding);
+    const maxHeight = Math.max(200, Number(this.settings.maxHeight) || DEFAULTS.maxHeight);
+    const first = measureContent(node, padding, maxHeight);
     if (!first) return null;
     let width = node.width;
-    let height = Math.max(node.height, first.height);
-    if (this.settings.widen && first.overflows) {
+    let height = first.height;
+    if (this.settings.widen) {
       const win = node.nodeEl && node.nodeEl.ownerDocument && node.nodeEl.ownerDocument.defaultView;
-      for (let step = 0; step < 4 && height > width * 1.4 && width < maxWidth; step++) {
+      for (let step = 0; step < 3 && width < maxWidth && height > width * 1.4; step++) {
         width = Math.min(maxWidth, Math.round(width * 1.25) + 16);
         try {
           if (typeof node.resize === 'function') node.resize({ width: width, height: Math.max(height, node.height) });
@@ -515,10 +555,14 @@ class CanvasAutoFitPlugin extends Plugin {
           break;
         }
         await nextFrame(win);
-        const again = measureContent(node, padding);
-        if (!again) break;
-        height = Math.max(height, again.height);
-        if (!again.overflows) break;
+        const again = measureContent(node, padding, maxHeight);
+        // Re-measuring may only ever reduce what we add, never stack it up.
+        if (!again) {
+          height = Math.max(node.height, height);
+          break;
+        }
+        height = Math.min(maxHeight, Math.max(node.height + again.overflow + padding, height));
+        if (again.overflow <= 2) break;
       }
     }
     return { width: width, height: height };
@@ -533,9 +577,14 @@ class CanvasAutoFitPlugin extends Plugin {
     try {
       const data = canvas.getData();
       if (!data || !Array.isArray(data.nodes)) return;
+      if (!this.fitted) this.fitted = new Map();
+      let state = this.fitted.get(view);
+      if (!state) {
+        state = new Map();
+        this.fitted.set(view, state);
+      }
       const sizes = new Map();
-      for (const raw of data.nodes) {
-        if (!isEligible(raw)) continue;
+      for (const raw of selectForMeasure(data, state)) {
         const node = canvas.nodes.get(raw.id);
         if (!node) continue;
         const size = await this.desiredSize(node);
@@ -549,6 +598,10 @@ class CanvasAutoFitPlugin extends Plugin {
       });
       if (!plan.changed) return;
       const applied = applyChanges(canvas, plan.changes);
+      for (const box of plan.changes) {
+        const raw = data.nodes.find((n) => n.id === box.id);
+        if (raw && sizes.has(box.id)) recordFit(state, raw, sizes.get(box.id));
+      }
       if (applied > 0) {
         if (typeof canvas.requestSave === 'function') canvas.requestSave();
         pushHistory(canvas);
@@ -643,6 +696,9 @@ module.exports.__test = {
   resolveOverlaps: resolveOverlaps,
   growGroups: growGroups,
   isEligible: isEligible,
+  textSignature: textSignature,
+  selectForMeasure: selectForMeasure,
+  recordFit: recordFit,
   applyChanges: applyChanges,
   pushHistory: pushHistory,
   DEFAULTS: DEFAULTS,
