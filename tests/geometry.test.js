@@ -327,3 +327,349 @@ test('a fit never balloons: no node ends up taller than the tallest content', ()
   }
   assertNoOverlaps(applyPlan(data, plan).nodes);
 });
+
+/* ---- runaway-growth guards (the defect reported on the real canvas) ---- */
+
+function fakeRun(data, state, measure) {
+  const sizes = new Map();
+  for (const raw of G.selectForMeasure(data, state)) {
+    const size = measure(raw);
+    if (size) sizes.set(raw.id, size);
+  }
+  const plan = G.planFit(data, { symmetry: true, groupPadding: 24, desired: (n) => sizes.get(n.id) || null });
+  const after = applyPlan(data, plan);
+  const moved = new Map(plan.changes.map((b) => [b.id, b]));
+  for (const raw of data.nodes) {
+    if (!sizes.has(raw.id)) continue;
+    const box = moved.get(raw.id);
+    G.recordFit(state, raw, box ? { width: box.width, height: box.height } : sizes.get(raw.id));
+  }
+  return after;
+}
+
+test('ten runs on the same canvas leave it byte-identical after the first', () => {
+  let data = roadmap();
+  const state = new Map();
+  const measure = (n) => (n.id === 'a' ? { width: 250, height: 240 } : null);
+  const once = fakeRun(data, state, measure);
+  const baseline = JSON.stringify(once);
+  assert.notEqual(baseline, JSON.stringify(data), 'the first run must actually change something');
+  for (let i = 0; i < 10; i++) {
+    data = fakeRun(data, state, measure);
+    assert.equal(JSON.stringify(data), baseline, 'run ' + (i + 2) + ' changed the canvas');
+  }
+});
+
+test('a measure that always asks for more cannot make the canvas grow twice', () => {
+  // Text nodes only: a note node is re-checked each pass by design, and the
+  // real measurement reports "fits" for it, so it cannot grow twice either.
+  let data = roadmap();
+  data.nodes = data.nodes.filter((n) => n.type !== 'file');
+  const state = new Map();
+  // This is the shape of the old bug: every measurement reports "still too short".
+  const greedy = (n) => ({ width: n.width, height: n.height + 50 });
+  const once = fakeRun(data, state, greedy);
+  const baseline = JSON.stringify(once);
+  for (let i = 0; i < 10; i++) {
+    data = fakeRun(data, state, greedy);
+    assert.equal(JSON.stringify(data), baseline, 'run ' + (i + 2) + ' grew again');
+  }
+});
+
+test('edited text is measured again and the node grows once more', () => {
+  let data = roadmap();
+  const state = new Map();
+  const measure = (n) => (n.id === 'a' ? { width: 250, height: 240 } : null);
+  data = fakeRun(data, state, measure);
+  const fitted = byId(data.nodes).get('a').height;
+  data = clone(data);
+  byId(data.nodes).get('a').text = 'now the text is much longer than it was before';
+  const after = fakeRun(data, state, (n) => (n.id === 'a' ? { width: 250, height: 400 } : null));
+  assert.ok(byId(after.nodes).get('a').height > fitted, 'changed text must grow the node');
+});
+
+test('no node may pass the height ceiling', () => {
+  const data = roadmap();
+  const plan = G.planFit(data, { symmetry: false, maxHeight: 1000, desired: () => ({ width: 250, height: 99999 }) });
+  const types = byId(data.nodes);
+  for (const box of plan.changes) {
+    if (types.get(box.id).type === 'group') continue; // a group spans its children on purpose
+    assert.ok(box.height <= 1000, box.id + ' = ' + box.height);
+  }
+});
+
+test('opening a canvas with never-fitted nodes fits them', () => {
+  const data = roadmap();
+  const state = new Map(); // a fresh open: nothing recorded yet
+  const after = fakeRun(data, state, (n) => ({ width: n.width, height: n.height + 120 }));
+  const map = byId(after.nodes);
+  const before = byId(data.nodes);
+  assert.ok(map.get('a').height > before.get('a').height, 'a was not fitted on open');
+  assert.ok(map.get('c').height > before.get('c').height, 'c was not fitted on open');
+  assert.equal(state.size > 0, true, 'the fit must be recorded');
+});
+
+test('a stale record cannot block a real fit', () => {
+  const data = roadmap();
+  const state = new Map();
+  // What 1.0.0 left behind: a record whose text matches but whose size is a lie.
+  G.recordFit(state, byId(data.nodes).get('a'), { width: 250, height: 9000 });
+  const after = fakeRun(data, state, (n) => (n.id === 'a' ? { width: 250, height: 300 } : null));
+  assert.equal(byId(after.nodes).get('a').height, 300, 'the node kept the bogus size instead of being fitted');
+});
+
+test('a node already at the recorded size is not measured or touched again', () => {
+  const data = roadmap();
+  const state = new Map();
+  const first = fakeRun(data, state, (n) => ({ width: n.width, height: n.height + 40 }));
+  const second = fakeRun(first, state, (n) => {
+    if (n.type === 'text') throw new Error('an unchanged text node must not be measured again');
+    return null;
+  });
+  assert.equal(JSON.stringify(second), JSON.stringify(first));
+});
+
+test('a canvas whose nodes already fit stays byte-identical', () => {
+  const data = {
+    nodes: [
+      { id: 'a', type: 'text', text: 'short', x: 0, y: 0, width: 250, height: 120 },
+      { id: 'b', type: 'text', text: 'short too', x: 300, y: 0, width: 250, height: 120 },
+    ],
+    edges: [],
+  };
+  const before = JSON.stringify(data);
+  const state = new Map();
+  const after = fakeRun(data, state, () => ({ width: 0, height: 0 }));
+  assert.equal(JSON.stringify(after), before);
+});
+
+/* ---- width fitting and the overlap guarantee ---- */
+
+test('chooseWidth: narrowest width that shows the text, never narrower, capped', () => {
+  assert.equal(G.chooseWidth({ natural: 900, current: 250, maxWidth: 640 }), 640);
+  assert.equal(G.chooseWidth({ natural: 300, current: 250, maxWidth: 640 }), 300);
+  assert.equal(G.chooseWidth({ natural: 200, current: 250, maxWidth: 640 }), 250);
+  assert.equal(G.chooseWidth({ natural: 0, current: 250, maxWidth: 640 }), 250);
+});
+
+test('a long paragraph gets wider, not taller, and pushes its neighbour right', () => {
+  const data = {
+    nodes: [
+      { id: 'p', type: 'text', text: 'one very long paragraph', x: 0, y: 0, width: 250, height: 90 },
+      { id: 'n', type: 'text', text: 'neighbour', x: 300, y: 0, width: 250, height: 90 },
+    ],
+    edges: [],
+  };
+  const plan = G.planFit(data, { symmetry: false, gap: 24, maxWidth: 640, desired: (x) => (x.id === 'p' ? { width: 640, height: 90 } : null) });
+  const map = byId(applyPlan(data, plan).nodes);
+  assert.equal(map.get('p').width, 640, 'the paragraph widened');
+  assert.equal(map.get('p').height, 90, 'the paragraph did not get taller');
+  assert.ok(map.get('n').x >= 640 + 24, 'the neighbour moved right');
+  assert.deepEqual(G.findOverlaps(applyPlan(data, plan), 0), []);
+});
+
+test('a node already at max width grows in height instead', () => {
+  const data = {
+    nodes: [{ id: 'p', type: 'text', x: 0, y: 0, width: 640, height: 120 }],
+    edges: [],
+  };
+  const plan = G.planFit(data, { symmetry: false, maxWidth: 640, desired: () => ({ width: 640, height: 320 }) });
+  const map = byId(applyPlan(data, plan).nodes);
+  assert.equal(map.get('p').width, 640);
+  assert.equal(map.get('p').height, 320);
+});
+
+test('dense canvas, neighbours on all four sides: no two rectangles intersect', () => {
+  const nodes = [];
+  let i = 0;
+  for (let row = 0; row < 4; row++) {
+    for (let col = 0; col < 4; col++) {
+      nodes.push({
+        id: 'd' + i,
+        type: 'text',
+        text: 'cell ' + i,
+        x: col * 240,
+        y: row * 170,
+        width: 200 + (i % 3) * 20,
+        height: 90 + (i % 4) * 15,
+      });
+      i++;
+    }
+  }
+  nodes.push({ id: 'ring', type: 'group', label: 'All', x: -60, y: -60, width: 1100, height: 800 });
+  nodes.push({ id: 'inner', type: 'group', label: 'Quad', x: -20, y: -20, width: 520, height: 380 });
+  nodes.push({ id: 'img', type: 'file', file: 'a.png', x: 1000, y: 100, width: 200, height: 150 });
+  const data = { nodes, edges: [] };
+  const desired = (n) => ({ width: 200 + ((n.id.length * 97) % 420), height: 90 + ((n.id.charCodeAt(1) * 37) % 240) });
+  const plan = G.planFit(data, { symmetry: true, gap: 24, groupPadding: 24, maxWidth: 640, desired });
+  const after = applyPlan(data, plan);
+  assert.deepEqual(G.findOverlaps(after, 0), []);
+  const again = G.planFit(after, { symmetry: true, gap: 24, groupPadding: 24, maxWidth: 640, desired });
+  assert.equal(again.changed, false, 'second run: ' + JSON.stringify(again.changes.slice(0, 3)));
+});
+
+test('positions Obsidian nudged out of place are pulled apart again', () => {
+  const data = {
+    nodes: [
+      { id: 'a', type: 'text', x: 0, y: 0, width: 300, height: 100 },
+      { id: 'b', type: 'text', x: 320, y: 0, width: 300, height: 100 },
+    ],
+    edges: [],
+  };
+  // What a snapping grid can do to a good plan: two boxes land on each other.
+  const snapped = clone(data);
+  for (const n of snapped.nodes) n.width = 320;
+  snapped.nodes[1].x = 240;
+  assert.deepEqual(G.findOverlaps(snapped, 0).length > 0, true, 'the fixture must start overlapping');
+  const fix = G.separate(snapped, { gap: 24, groupPadding: 24 });
+  assert.deepEqual(G.findOverlaps(applyPlan(snapped, fix), 0), []);
+});
+
+/* ---- horizontal clipping ---- */
+
+test('widthForNode: add room for clipped text, refuse to call a capped node fitted', () => {
+  assert.equal(G.widthForNode({ natural: 250, current: 250, maxWidth: 640, hOverflow: 0 }), 250);
+  assert.equal(G.widthForNode({ natural: 250, current: 250, maxWidth: 640, hOverflow: 120, padding: 0 }), 370);
+  assert.equal(G.widthForNode({ natural: 640, current: 640, maxWidth: 640, hOverflow: 90 }), null);
+});
+
+test('a node whose text is clipped grows until nothing runs past the edge', () => {
+  // The text needs 400px; the measurement reports the remaining overflow.
+  const needs = 400;
+  let data = {
+    nodes: [{ id: 'x', type: 'text', text: 'metlife-roadmap.canvas and more words', x: 0, y: 0, width: 200, height: 90 }],
+    edges: [],
+  };
+  const state = new Map();
+  const run = (canvasData) => {
+    const node = canvasData.nodes[0];
+    const width = G.widthForNode({
+      natural: 0,
+      current: node.width,
+      maxWidth: 640,
+      hOverflow: Math.max(0, needs - node.width),
+      padding: 0,
+    });
+    if (width === null) return canvasData;
+    const desired = (n) => (n.id === 'x' ? { width: width, height: node.height } : null);
+    const plan = G.planFit(canvasData, { symmetry: false, desired: desired });
+    const after = applyPlan(canvasData, plan);
+    G.recordFit(state, node, { width: width, height: node.height });
+    return after;
+  };
+  data = run(data);
+  assert.equal(byId(data.nodes).get('x').width, needs, 'the node grew to the width its text needs');
+  const baseline = JSON.stringify(data);
+  for (let i = 0; i < 9; i++) {
+    data = run(data);
+    assert.equal(JSON.stringify(data), baseline, 'run ' + (i + 2) + ' changed a fitted node');
+  }
+});
+
+test('a token longer than the max width is never recorded as fitted', () => {
+  const width = G.widthForNode({ natural: 900, current: 640, maxWidth: 640, hOverflow: 260 });
+  assert.equal(width, null);
+});
+
+/* ---- the persisted-geometry guarantee and undo ---- */
+
+function fakeCanvas(data, opts) {
+  const o = opts || {};
+  const live = clone(data);
+  const nodes = new Map();
+  for (const n of live.nodes) {
+    nodes.set(n.id, {
+      id: n.id,
+      moveAndResize(box) {
+        if (o.frozen) return; // a canvas that refuses the write
+        const snap = (v) => (o.grid ? Math.round(v / o.grid) * o.grid : v);
+        n.x = snap(box.x);
+        n.y = snap(box.y);
+        n.width = snap(box.width);
+        n.height = snap(box.height);
+      },
+    });
+  }
+  return { nodes: nodes, getData: () => live, requestSave: () => {} };
+}
+
+function passOverFake(canvas, opts) {
+  const o = opts || {};
+  const gap = o.gap || 24;
+  const before = G.snapshotOf(canvas.getData());
+  const plan = G.planFit(canvas.getData(), {
+    symmetry: true,
+    gap: gap,
+    groupPadding: 24,
+    maxWidth: 640,
+    desired: o.desired || (() => null),
+  });
+  const applied = G.applyChanges(canvas, plan.changes);
+  if (!applied) return { changed: false, reverted: false };
+  for (let round = 0; round < 3; round++) {
+    const fresh = canvas.getData();
+    if (G.findOverlaps(fresh, 1).length === 0) break;
+    const fix = G.separate(fresh, { gap: gap, groupPadding: 24 });
+    if (!fix.changed) break;
+    if (G.applyChanges(canvas, fix.changes) === 0) break;
+  }
+  const persisted = canvas.getData();
+  if (G.findOverlaps(persisted, 1).length > 0) {
+    const back = G.restorePlan(before, persisted);
+    if (back.length) G.applyChanges(canvas, back);
+    return { changed: true, reverted: true };
+  }
+  return { changed: true, reverted: false };
+}
+
+test('persisted geometry after a write-back has zero intersections', () => {
+  const nodes = [];
+  for (let row = 0; row < 5; row++) {
+    for (let col = 0; col < 5; col++) {
+      const i = row * 5 + col;
+      nodes.push({ id: 'n' + i, type: 'text', text: 'box ' + i, x: col * 210, y: row * 160, width: 190, height: 100 });
+    }
+  }
+  nodes.push({ id: 'g', type: 'group', label: 'All', x: -60, y: -60, width: 1150, height: 900 });
+  const data = { nodes: nodes, edges: [] };
+  // Snap to a 20px grid, the way a canvas with snapping on can move things.
+  const canvas = fakeCanvas(data, { grid: 20 });
+  const result = passOverFake(canvas, {
+    desired: (n) => ({ width: 190 + ((n.id.length * 131) % 380), height: 100 + ((n.id.charCodeAt(1) * 53) % 260) }),
+  });
+  assert.equal(result.reverted, false, 'the pass must not need a revert');
+  assert.deepEqual(G.findOverlaps(canvas.getData(), 0), [], 'persisted boxes must not intersect');
+});
+
+test('a canvas that refuses the write is put back exactly as it was', () => {
+  const data = {
+    nodes: [
+      { id: 'a', type: 'text', x: 0, y: 0, width: 200, height: 90 },
+      { id: 'b', type: 'text', x: 100, y: 0, width: 200, height: 90 },
+    ],
+    edges: [],
+  };
+  const before = JSON.stringify(data);
+  const canvas = fakeCanvas(data, { frozen: true });
+  const result = passOverFake(canvas, { desired: () => ({ width: 600, height: 400 }) });
+  assert.equal(result.reverted, true, 'a pass that cannot be made clean must revert');
+  assert.equal(JSON.stringify(canvas.getData()), before);
+});
+
+test('undo restores every size and position from the snapshot', () => {
+  const data = {
+    nodes: [
+      { id: 'a', type: 'text', x: 5, y: 7, width: 200, height: 90 },
+      { id: 'b', type: 'text', x: 233, y: 11, width: 200, height: 90 },
+    ],
+    edges: [],
+  };
+  const before = G.snapshotOf(data);
+  const canvas = fakeCanvas(data);
+  passOverFake(canvas, { desired: () => ({ width: 600, height: 400 }) });
+  assert.notDeepEqual(G.snapshotOf(canvas.getData()), before, 'the fit must have changed something');
+  const back = G.restorePlan(before, canvas.getData());
+  assert.ok(back.length > 0);
+  G.applyChanges(canvas, back);
+  assert.deepEqual(G.snapshotOf(canvas.getData()), before, 'undo must restore the exact geometry');
+});
