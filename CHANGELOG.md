@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.12
+
+- Fixed the guard that stopped every fit on the phone. It read `isEditing` as a
+  bare property and tested every node type; on a device where a node reports it
+  as a method (or where an image or link node carries one) the guard was true for
+  ever and each pass ended in 0 ms with "a node was being edited". It now reads
+  the value whether it is a boolean, a getter or a method, and only for text and
+  markdown-note nodes, which are the only ones that can be edited.
+- A node that really is being edited no longer stops the whole pass: it is left
+  untouched and named in the report, and the rest of the canvas is still fitted.
+  When the edit ends, one cheap check (which only reads the edit state, never
+  measures) runs a full pass.
+- The report keeps the last finished pass even if the canvas view is recreated,
+  so "no fit has finished" no longer appears after switching files or tabs.
+- The probe now picks a node whose content is really in the DOM, prefers a text
+  node, and says how many of the canvas's nodes are mounted. It also prints, for
+  the first nodes, what the edit guard sees (`isEditing=boolean (true)` /
+  `isEditing=function (a function)`).
+- The measure test now runs on a text node with real text, and prints how much
+  markdown it measured.
+- Obsidian app version on mobile: neither `app.version` nor the user agent has
+  it, so it is read from the app's own Capacitor bridge (`App.getInfo()`), with
+  `app.version`, `app.manifest.version` and the user agent as fallbacks.
+- Opening a canvas no longer gives up silently: if the canvas object is not built
+  yet the wait is guarded (it used to throw and never try that view again), the
+  view is only marked as handled once the canvas is usable, and a canvas that is
+  still not ready after 10 s is recorded as skipped with that reason.
+
 ## 1.0.11
 
 Diagnostics only. The fitting code is unchanged from 1.0.10.

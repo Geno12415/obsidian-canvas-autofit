@@ -17,8 +17,17 @@ const { Plugin, PluginSettingTab, Setting, Notice, Modal, MarkdownRenderer, Comp
 const apiVersion = obsidian.apiVersion || 'unknown';
 
 // The app version, not the API version: this is the build he is actually running.
-function appVersionOf(app) {
+// On mobile neither app.version nor the user agent carries it; the app is a
+// Capacitor shell, and its own bridge answers App.getInfo() with {version, build}.
+async function appVersionOf(app) {
   try { if (app && app.version) return String(app.version); } catch (e) { /* keep looking */ }
+  try {
+    const cap = typeof window !== 'undefined' ? window.Capacitor : null;
+    if (cap && typeof cap.nativePromise === 'function') {
+      const info = await cap.nativePromise('App', 'getInfo');
+      if (info && info.version) return String(info.version) + (info.build ? ' (' + info.build + ')' : '');
+    }
+  } catch (e) { /* keep looking */ }
   try { if (app && app.manifest && app.manifest.version) return String(app.manifest.version); } catch (e) { /* keep looking */ }
   try {
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
@@ -171,12 +180,17 @@ async function plan(original, needAt, cfg) {
   const sweep = async (record) => {
     const order = nodes.filter(isNoteNode)
       .sort((a, b) => a.y + a.height - (b.y + b.height) || a.x - b.x);
+    const skip = c.skip instanceof Set ? c.skip : new Set(c.skip || []);
     for (const n of order) {
       const startW = n.width;
       let row = null;
       if (record) {
         row = { id: n.id, type: n.type, from: { width: startW, height: n.height }, required: null, wrote: false, step: '' };
         report.rows.push(row);
+      }
+      if (skip.has(n.id)) {
+        if (row) row.step = 'being edited, left alone';
+        continue;
       }
       const now = await needAt(n, n.width);
       if (!now) {
@@ -255,6 +269,39 @@ function lexLess(a, b) {
 
 
 // ---------- 3. PASS and TRIGGERS ----------
+// Obsidian's canvas nodes carry `isEditing`; on some node classes it is a plain
+// boolean, on others a method. Reading it as a bare property made every pass stop
+// with "a node was being edited" even when nothing was being edited, so it is read
+// through this: only notes can be edited, and a callable is called.
+function dataOf(n) {
+  try { return (n && n.getData && n.getData()) || {}; } catch (e) { return {}; }
+}
+
+function editableNode(n) {
+  const d = dataOf(n);
+  if (d.type === 'text') return true;
+  return d.type === 'file' && /\.md$/i.test(d.file || '');
+}
+
+function editingNow(n) {
+  try {
+    const v = n && n.isEditing;
+    return typeof v === 'function' ? !!v.call(n) : !!v;
+  } catch (e) {
+    return false;
+  }
+}
+
+function editingIds(canvas) {
+  const out = [];
+  try {
+    for (const n of canvas.nodes.values()) {
+      if (editableNode(n) && editingNow(n)) out.push(n.id);
+    }
+  } catch (e) { /* canvas not readable: treat as nothing editing */ }
+  return out;
+}
+
 // One undo step per pass. Obsidian pushes canvas history on a 250 ms debounce,
 // so the writes are followed by one save and then a forced flush of that push:
 // the whole pass lands as a single entry. A canvas with no history entry yet
@@ -280,7 +327,10 @@ async function runPass(env, view, cfg, why) {
   if (!canvas) return note('there is no canvas object on this view');
   if (!view.containerEl.offsetWidth) return note('the canvas pane has no width yet (hidden tab or still loading)');
   if (!canvas.nodes || !canvas.nodes.size) return note('the canvas has no nodes loaded yet');
-  if (Array.from(canvas.nodes.values()).some((n) => n.isEditing)) return note('a node was being edited');
+  // A node being edited is left exactly as it is; the rest of the canvas is still
+  // fitted. One node must never be able to stop the whole pass.
+  const editing = editingIds(canvas);
+  if (editing.length) note('left alone because it is being edited: ' + editing.join(', '));
   const startedAt = Date.now();
   const before = canvas.getData().nodes;
   const memo = new Map(); // lives for this pass only
@@ -291,11 +341,12 @@ async function runPass(env, view, cfg, why) {
     const key = n.id + ':' + width;
     if (!memo.has(key)) memo.set(key, await measure(env, view, src.markdown, src.path, width));
     return memo.get(key);
-  }, cfg);
+  }, Object.assign({}, cfg, { skip: editing }));
   // the user may have moved something while we were measuring
   if (JSON.stringify(canvas.getData().nodes) !== JSON.stringify(before)) return note('the canvas changed while it was being measured');
   write(canvas, result.changes);
   result.report.ms = Date.now() - startedAt;
+  result.report.editing = editing;
   result.report.undo = {
     path: view.file && view.file.path,
     nodes: result.changes.map((b) => {
@@ -308,7 +359,7 @@ async function runPass(env, view, cfg, why) {
 
 function install(plugin, env, cfg) {
   const getCfg = () => (typeof cfg === 'function' ? cfg() : cfg);
-  const seen = new WeakMap(), busy = new WeakSet(), timers = new WeakMap();
+  const seen = new WeakMap(), busy = new WeakSet(), timers = new WeakMap(), waiting = new WeakSet();
   const textOf = (view) => JSON.stringify(view.canvas.getData().nodes.map((n) => [n.id, n.text || n.file]));
 
 
@@ -335,8 +386,12 @@ function install(plugin, env, cfg) {
       const ms = Date.now() - started;
       if (report) {
         if (plugin.reports) plugin.reports.set(view, report);
+        plugin.lastReport = report; // survives the view being recreated
         const wrote = report.undo ? report.undo.nodes.length : 0;
         record(view, wrote ? 'wrote' : 'ran', wrote ? wrote + ' node(s) written' : 'nothing needed changing', { ms: ms });
+        // an edited node was left alone: wait for the edit to end, checking only
+        // the edit state (cheap), then fit the whole canvas once
+        if (report.editing && report.editing.length) pollWhenIdle(view);
         return report;
       }
       record(view, 'skipped', reason || 'the pass could not run', { ms: ms });
@@ -355,17 +410,40 @@ function install(plugin, env, cfg) {
     clearTimeout(timers.get(view));
     if (view.containerEl.isConnected) timers.set(view, setTimeout(() => run(view), 700));
   };
+  // cheap loop: only reads the edit state, never measures, until the edit ends
+  const pollWhenIdle = (view) => {
+    clearTimeout(timers.get(view));
+    timers.set(view, setTimeout(() => {
+      try {
+        if (!view.containerEl.isConnected) return;
+        if (editingIds(view.canvas).length) return pollWhenIdle(view);
+        run(view);
+      } catch (e) { /* the view went away */ }
+    }, 2000));
+  };
 
   const open = async (view) => {
 
     const path = view.file && view.file.path;
     if (!path || (seen.get(view) || {}).path === path) return;
+    // wait for canvas DATA and a visible pane, not for node content; view.canvas
+    // does not exist until the canvas view finishes loading, so it is guarded
+    if (waiting.has(view)) return;
+    waiting.add(view);
+    const ready = () => {
+      try { return !!(view.canvas && view.canvas.nodes && view.canvas.nodes.size && view.containerEl.offsetWidth); }
+      catch (e) { return false; }
+    };
+    try {
+      for (let i = 0; i < 100 && !ready(); i++) await sleep(100);
+    } finally { waiting.delete(view); }
+    if (!ready()) {
+      record(view, 'skipped', 'the canvas was not ready yet (no nodes or no width after 10 s)');
+      return;
+    }
     const state = { path: path, text: '' };
-    seen.set(view, state);
-    // wait for canvas DATA and a visible pane, not for node content
-    for (let i = 0; i < 100 && !(view.canvas.nodes.size && view.containerEl.offsetWidth); i++) await sleep(100);
-    if (!(view.canvas.nodes.size && view.containerEl.offsetWidth)) return seen.delete(view); // retry on next event
-    state.text = textOf(view);
+    seen.set(view, state); // only after the canvas is usable, so a failure can retry
+    try { state.text = textOf(view); } catch (e) { state.text = ''; }
     if (!view.__cafWrapped) {
       view.__cafWrapped = true;
       const canvas = view.canvas, original = canvas.requestSave;
@@ -558,7 +636,7 @@ function chainOf(el, depth) {
 }
 
 async function probe(env, view) {
-  const out = { at: Date.now(), path: (view.file && view.file.path) || '', paneWidth: 0, nodes: -1, shell: {}, sample: null, measure: null };
+  const out = { at: Date.now(), path: (view.file && view.file.path) || '', paneWidth: 0, nodes: -1, mounted: 0, shell: {}, sample: null, measure: null, editing: [] };
   try { out.paneWidth = view.containerEl.offsetWidth; } catch (e) { out.paneWidth = -1; }
   try { out.nodes = view.canvas && view.canvas.nodes ? view.canvas.nodes.size : -1; } catch (e) { out.nodes = -1; }
   const sel = {
@@ -572,32 +650,65 @@ async function probe(env, view) {
   for (const k of Object.keys(sel)) {
     try { out.shell[k] = view.containerEl.querySelectorAll(sel[k]).length; } catch (e) { out.shell[k] = -1; }
   }
-  let first = null;
+
+  let all = [];
+  try { all = Array.from(view.canvas.nodes.values()); } catch (e) { all = []; }
+
+  // how the edit guard sees each node: this is what stopped every pass on the phone
+  for (const n of all.slice(0, 4)) {
+    const d = dataOf(n);
+    let kind = 'undefined';
+    let value = null;
+    try {
+      const v = n.isEditing;
+      kind = typeof v;
+      value = typeof v === 'function' ? 'a function' : String(v);
+    } catch (e) { kind = 'throws'; value = String((e && e.message) || e); }
+    out.editing.push({ id: n.id, type: d.type || '?', isEditing: kind, value: value });
+  }
+
+  // a node whose content is really in the DOM, preferring a text node
   try {
-    const all = Array.from(view.canvas.nodes.values());
-    first = all.find((n) => { try { return n.getData && n.getData().type === 'text'; } catch (e) { return false; } }) || all[0] || null;
-    if (first && first.nodeEl) {
-      const content = first.nodeEl.querySelector('.canvas-node-content');
+    const mounted = all.filter((n) => {
+      try { return n.nodeEl && n.nodeEl.querySelector('.canvas-node-content'); } catch (e) { return false; }
+    });
+    out.mounted = mounted.length;
+    const withPreview = mounted.filter((n) => {
+      try { return n.nodeEl.querySelector('.canvas-node-content .markdown-preview-view'); } catch (e) { return false; }
+    });
+    const pick = withPreview.find((n) => dataOf(n).type === 'text') || withPreview[0] || mounted.find((n) => dataOf(n).type === 'text') || mounted[0];
+    if (pick) {
+      const content = pick.nodeEl.querySelector('.canvas-node-content');
       out.sample = {
-        id: first.id,
-        outer: String(first.nodeEl.className || ''),
+        id: pick.id,
+        type: dataOf(pick).type || '?',
+        outer: String(pick.nodeEl.className || ''),
         content: content ? String(content.className || '') : '(no .canvas-node-content found)',
-        chain: chainOf(first.nodeEl, 6),
+        chain: chainOf(content || pick.nodeEl, 5),
+        previewInDom: !!(content && content.querySelector('.markdown-preview-view')),
       };
     } else {
-      out.sample = { error: 'no node element is mounted on this canvas' };
+      out.sample = { error: 'none of the ' + all.length + ' nodes has its content in the DOM' };
     }
   } catch (e) {
     out.sample = { error: String((e && e.message) || e) };
   }
+
+  // measure a real text node: that is the case the fit depends on
   try {
-    if (first && first.getData) {
-      const data = first.getData();
+    const textNode = all.find((n) => {
+      const d = dataOf(n);
+      return d.type === 'text' && String(d.text || '').trim().length > 0;
+    }) || all.find((n) => dataOf(n).type === 'text');
+    if (textNode) {
+      const data = dataOf(textNode);
       const src = await sourceOf(env, data);
       if (src) {
         const m = await measure(env, view, src.markdown, src.path, data.width);
-        out.measure = { id: data.id, width: data.width, height: m ? m.height : null };
+        out.measure = { id: data.id, width: data.width, height: m ? m.height : null, chars: String(src.markdown || '').length };
       }
+    } else {
+      out.measure = { id: '', width: 0, height: null, error: 'this canvas has no text node to test' };
     }
   } catch (e) {
     out.measure = { id: '', width: 0, height: null, error: String((e && e.message) || e) };
@@ -635,12 +746,17 @@ function formatReport(report, status) {
   if (pr) {
     lines.push('');
     lines.push('canvas now: ' + (pr.nodes >= 0 ? pr.nodes + ' nodes' : 'canvas not readable') + '  ·  pane ' + pr.paneWidth + ' px' + (pr.path ? '  ·  ' + pr.path : ''));
+    if (pr.mounted !== undefined) lines.push('nodes with their content in the DOM: ' + pr.mounted + ' of ' + pr.nodes);
     if (pr.shell) lines.push('classes found here: ' + Object.keys(pr.shell).map((k) => '.' + k + '=' + pr.shell[k]).join('  '));
-    if (pr.sample && pr.sample.chain) lines.push('one real node: ' + pr.sample.chain);
+    if (pr.sample && pr.sample.chain) lines.push('one real node (' + (pr.sample.id || '?') + ', ' + (pr.sample.type || '?') + '): ' + pr.sample.chain);
     if (pr.sample && pr.sample.error) lines.push('could not read a real node: ' + pr.sample.error);
+    if (pr.editing && pr.editing.length) {
+      lines.push('edit guard sees: ' + pr.editing.map((e) => e.id + ' [' + e.type + '] isEditing=' + e.isEditing + (e.value !== null ? ' (' + e.value + ')' : '')).join('  ·  '));
+    }
     if (pr.measure) {
       lines.push('measure test: ' + (pr.measure.id || '?') + ' at ' + pr.measure.width + ' px -> ' +
-        (pr.measure.height === null ? 'COULD NOT BE MEASURED' + (pr.measure.error ? ' (' + pr.measure.error + ')' : '') : pr.measure.height + ' px high'));
+        (pr.measure.height === null ? 'COULD NOT BE MEASURED' + (pr.measure.error ? ' (' + pr.measure.error + ')' : '') : pr.measure.height + ' px high') +
+        (pr.measure.chars ? ' (' + pr.measure.chars + ' characters of markdown)' : ''));
     }
     if (pr.measureFail) {
       lines.push('why measurement failed: shell height ' + pr.measureFail.shellHeight + ', content height ' + pr.measureFail.contentHeight +
@@ -711,14 +827,14 @@ class CanvasAutoFitPlugin extends Plugin {
       name: 'Show last auto-fit report',
       callback: async () => {
         const view = this.canvasView();
-        const report = view ? this.reports.get(view) : null;
+        const report = (view && this.reports.get(view)) || this.lastReport || null;
         let pr = null;
         if (view) {
           try { pr = await probe(this.env, view); } catch (e) { pr = { error: String((e && e.message) || e) }; }
         }
         const status = {
           version: (this.manifest && this.manifest.version) || '?',
-          appVersion: appVersionOf(this.app),
+          appVersion: await appVersionOf(this.app),
           apiVersion: apiVersion,
           platform: (function () { try { return Platform.isMobile ? 'mobile' : 'desktop'; } catch (e) { return 'unknown'; } })(),
           loadedAt: this.status.loadedAt,
@@ -742,6 +858,7 @@ class CanvasAutoFitPlugin extends Plugin {
         const report = await this.core.fitNow(view);
         if (report) {
           this.reports.set(view, report);
+          this.lastReport = report;
           const wrote = report.undo ? report.undo.nodes.length : 0;
           new Notice('Canvas Auto-Fit: ' + (wrote ? wrote + ' node(s) resized.' : 'every node already fits.'));
           return;
@@ -884,6 +1001,8 @@ class CanvasAutoFitSettingTab extends PluginSettingTab {
 module.exports = CanvasAutoFitPlugin;
 module.exports.__test = {
   plan: plan,
+  editingIds: editingIds,
+  editableNode: editableNode,
   write: write,
   growHeight: growHeight,
   repairOverlaps: repairOverlaps,
