@@ -1,21 +1,26 @@
 # Canvas Auto-Fit
 
 An Obsidian plugin for canvases. Turn it on once and forget it: every canvas
-opens already fitted, and it re-fits itself after you edit a node.
+opens already fitted, and it fits itself again after you edit a node's text.
 
 ## What it does
 
 1. **Fits the text.** A text or note node grows until all of its text is
-   visible, in height and in width. When a node grows into a neighbour, the
-   neighbour moves aside instead of being covered.
-2. **Evens out rows.** Nodes sitting in the same horizontal row all take the
-   height of the tallest one, so the row reads as one even band.
-3. **Grows the groups.** A group grows to hold every node inside it plus a
-   small margin, and groups inside groups grow too, so nothing sticks out.
+   visible: first into the free space below it, then wider into free space to
+   its right (up to the max width), and if neither is enough it pushes the
+   nodes below it further down instead of covering them.
+2. **Evens out rows.** Nodes sitting in the same row all take the height of the
+   tallest one, so the row reads as one even band. This is a separate switch and
+   it is on by default.
+3. **Grows the groups.** A group grows to hold every node inside it plus a small
+   margin, and groups inside groups grow too, so nothing sticks out of its box.
 
 It never shrinks a node you sized by hand, and it never touches images, PDFs,
-web links or audio nodes. It only ever changes a node's size and position,
-never its text and never a file on disk.
+web links or audio nodes except to move them out of the way. It only ever
+changes a node's size and position, never its text and never a file on disk.
+
+A node that already fits is not written to at all. Opening a canvas that is
+already fitted changes nothing and adds nothing to the undo history.
 
 ## Settings
 
@@ -24,11 +29,24 @@ never its text and never a file on disk.
 | Auto-fit canvas nodes | on | The main switch. Off means the plugin does nothing. |
 | Row symmetry | on | Off: each node keeps its own content height instead of matching its row. |
 | Widest a node may grow | 640 | Long text widens up to this, then only gets taller. |
-| Space between nodes | 24 | Gap left when one node pushes another aside. |
+| Tallest a node may grow | 4000 | A node never grows taller than this. |
+| Space between nodes | 24 | Gap left between nodes when one is pushed aside. |
 | Margin inside groups | 24 | Room a group keeps around the nodes inside it. |
-| Max height | 4000 | A node never grows taller than this. |
 
-One undo puts the canvas back the way it was before a fit. If Obsidian's undo is not enough, the command **Undo last auto-fit on this canvas** restores the sizes and positions from before the last fit.
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| Show last auto-fit report | One line per node: the size it needs, the size it had, the size it got, and which step did it. Also lists nodes it could not measure and nodes still too narrow. |
+| Run auto-fit on the active canvas now | Fits the canvas you are looking at, without waiting for a reopen. |
+| Undo last auto-fit on this canvas | Puts back the sizes and positions from before the last fit. |
+| Repair overlapping nodes on this canvas | One-shot fix for boxes that were already overlapping before the plugin ran. The automatic fit never moves nodes to fix old overlaps; this does, when you ask. |
+
+Obsidian's own undo puts a whole fit back: a fit writes once, saves once, and
+forces Obsidian's debounced history push to land immediately, so the pass is a
+single history entry. If that ever fails on a device, the **Undo last auto-fit
+on this canvas** command restores the sizes and positions from before the last
+fit regardless.
 
 ## Install with BRAT
 
@@ -42,13 +60,23 @@ One undo puts the canvas back the way it was before a fit. If Obsidian's undo is
 Copy `main.js`, `manifest.json` and `styles.css` into
 `<your vault>/.obsidian/plugins/canvas-auto-fit/` and enable the plugin.
 
+## How it decides
+
+- The size a node needs comes from its markdown, rendered into a copy of a
+  canvas node placed off-screen at a candidate width. The live node is never
+  measured, so its current size can never influence its next size.
+- One pass: measure every note, work out the whole layout on plain numbers, then
+  write the result once and save once.
+- A node that already fits is skipped, with a 4 px tolerance. That is what makes
+  a second pass write nothing.
+
 ## Credit
 
 The idea of resizing a canvas node to its content comes from
 [Quorafind/Obsidian-Node-Auto-Resize](https://github.com/Quorafind/Obsidian-Node-Auto-Resize)
 by Boninall. That project ships no LICENSE file, so no code was reused here;
-this is a separate implementation with its own geometry, symmetry, group and
-undo behaviour.
+this is a separate implementation with its own measurement, geometry, symmetry,
+group and undo behaviour.
 
 ## Licence
 

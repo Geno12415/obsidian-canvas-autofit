@@ -1,6 +1,44 @@
 # Changelog
 
+## 1.0.10
+
+This release throws away the old measurement code and rebuilds the core on a
+different principle: a node's needed size is computed from its markdown, never
+read back from the node itself.
+
+- Measurement: the node's markdown is rendered into a copy of a canvas node that
+  sits off-screen at a candidate width, and that copy's height is read. The live
+  node is never used as its own measuring stick, so a node can no longer feed its
+  own size back into the next measurement.
+- One pass per canvas open: measure every note, work out the whole layout on
+  plain data, then write the result once and save once. There is no retry ladder
+  and no DOM observer.
+- Idempotent: a node that already fits is not touched at all (4 px tolerance), so
+  running a second pass writes nothing. A pass that writes nothing leaves the
+  canvas and its undo history alone.
+- Rows for symmetry are decided from the layout as it was before the pass, so a
+  node that grows tall in the middle of a pass cannot merge two rows.
+- Group growth: a node first grows into the free space below it, then widens into
+  free space to its right (up to the max width), and only then inserts a
+  horizontal strip at its bottom edge. The strip pushes everything below it down
+  and stretches every group that crosses that line, so nothing overlaps and no
+  node leaves its group.
+- Long unbreakable text (URLs, file names) is handled by widening the node until
+  the token fits. If it cannot fit under the max width, the node keeps its width
+  and the report says which nodes are still too narrow.
+- One undo step per pass: the writes are followed by a single save and then a
+  forced flush of Obsidian's debounced canvas history push, so one undo puts the
+  whole pass back. A fresh canvas with no history entry gets its pre-edit state
+  pushed first, or its first edit would not be undoable.
+- Commands: **Show last auto-fit report** (per node: needed size, size before,
+  size after, what step did it), **Run auto-fit on the active canvas now**,
+  **Undo last auto-fit on this canvas**, and **Repair overlapping nodes on this
+  canvas** for overlaps that were already there before the plugin ran.
+- Removed: the importData wrapper, the retry delays, the DOM observer, the write
+  budget, the three-times ceiling and the session size table.
+
 ## 1.0.9
+
 
 - Width no longer grows without limit. The natural width was read from the
   node's own box, so a wide box reported itself as needing to be wider. Width
