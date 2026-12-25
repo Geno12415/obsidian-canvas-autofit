@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, Modal } = require('obsidian');
 
 const DEFAULTS = {
   enabled: true,
@@ -346,6 +346,66 @@ function separate(data, opts) {
   });
 }
 
+/**
+ * The diagnostic report as plain text. Pure, so the tests can read it.
+ */
+function formatReport(report, data) {
+  const r = report || {};
+  const nodes = (r.nodes || []).slice();
+  const fitted = nodes.filter((n) => n.status === 'fitted').length;
+  const skipped = nodes.length - fitted;
+  const lines = [];
+  lines.push('Canvas Auto-Fit report');
+  lines.push(
+    'summary: ' + nodes.length + ' nodes found, ' + fitted + ' fitted, ' + skipped + ' skipped' +
+      ' | canvas: ' + ((data && data.nodes && data.nodes.length) || 0) + ' nodes'
+  );
+  lines.push(
+    'passes: ' + (r.attempts || 0) + ' attempts, last trigger: ' + (r.lastTrigger || 'none') +
+      ', last pass took ' + (r.lastDuration || 0) + ' ms' +
+      (r.firstMeasurableMs === null || r.firstMeasurableMs === undefined
+        ? ', nothing measurable yet'
+        : ', first measurable content after ' + r.firstMeasurableMs + ' ms')
+  );
+  lines.push(
+    'verify rounds (overlapping pairs found): ' +
+      ((r.rounds && r.rounds.length) ? r.rounds.join(', ') : 'none')
+  );
+  lines.push('');
+  for (const n of nodes) {
+    const before = n.before ? n.before.width + 'x' + n.before.height + ' @ ' + n.before.x + ',' + n.before.y : '?';
+    const after = n.after ? n.after.width + 'x' + n.after.height + ' @ ' + n.after.x + ',' + n.after.y : '-';
+    lines.push(
+      n.id + ' [' + (n.type || '?') + '] ' + n.status.toUpperCase() +
+        (n.reason ? ' (' + n.reason + ')' : '') +
+        ' | before ' + before + ' | after ' + after
+    );
+  }
+  return lines.join('\n');
+}
+
+class ReportModal extends Modal {
+  constructor(app, text) {
+    super(app);
+    this.text = text;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl('h3', { text: 'Canvas Auto-Fit report' });
+    const pre = contentEl.createEl('pre');
+    pre.setText(this.text);
+    pre.style.whiteSpace = 'pre-wrap';
+    pre.style.fontSize = '11px';
+    pre.style.userSelect = 'text';
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
 /** Geometry of every node, for putting the canvas back exactly as it was. */
 function snapshotOf(data) {
   return {
@@ -599,6 +659,20 @@ class CanvasAutoFitPlugin extends Plugin {
     this.registerEvent(this.app.workspace.on('file-open', () => this.attachAll()));
 
     this.addCommand({
+      id: 'show-report',
+      name: 'Show last auto-fit report',
+      checkCallback: (checking) => {
+        const view = this.activeCanvasView() || this.lastReportView;
+        if (!view || !view.__cafReport) return false;
+        if (!checking) {
+          const data = view.canvas && typeof view.canvas.getData === 'function' ? view.canvas.getData() : null;
+          new ReportModal(this.app, formatReport(view.__cafReport, data)).open();
+        }
+        return true;
+      },
+    });
+
+    this.addCommand({
       id: 'undo-last-fit',
       name: 'Undo last auto-fit on this canvas',
       checkCallback: (checking) => {
@@ -715,12 +789,13 @@ class CanvasAutoFitPlugin extends Plugin {
    * nothing to do costs nothing and writes nothing.
    */
   kick(view) {
+    view.__cafKickAt = Date.now();
     if (!this.kicks) this.kicks = new Map();
     const old = this.kicks.get(view);
     if (old) for (const t of old) clearTimeout(t);
     const timers = [150, 900, 2200, 4500].map((delay) =>
       setTimeout(() => {
-        if (this.kicks && this.kicks.get(view) === timers) this.runPass(view);
+        if (this.kicks && this.kicks.get(view) === timers) this.runPass(view, 'open');
       }, delay)
     );
     this.kicks.set(view, timers);
@@ -732,7 +807,7 @@ class CanvasAutoFitPlugin extends Plugin {
     if (previous) clearTimeout(previous);
     const timer = setTimeout(() => {
       this.timers.delete(view);
-      this.runPass(view);
+      this.runPass(view, 'edit');
     }, typeof delay === 'number' ? delay : 500);
     this.timers.set(view, timer);
   }
@@ -748,7 +823,11 @@ class CanvasAutoFitPlugin extends Plugin {
   }
 
   /** Desired size for one rendered node: grow to fit, then widen if very tall. */
-  async desiredSize(node) {
+  async desiredSize(node, diag) {
+    const why = (reason) => {
+      if (diag) diag.reason = reason;
+      return null;
+    };
     const padding = this.settings.contentPadding;
     const maxWidth = Math.max(120, Number(this.settings.maxWidth) || DEFAULTS.maxWidth);
     const maxHeight = Math.max(200, Number(this.settings.maxHeight) || DEFAULTS.maxHeight);
@@ -756,6 +835,7 @@ class CanvasAutoFitPlugin extends Plugin {
 
     // Width first: the narrowest width that shows the text on one line, capped.
     const natural = this.settings.widen ? naturalWidthOf(node, padding) : 0;
+    if (diag) diag.naturalWidth = natural;
     let width = chooseWidth({ natural: natural, current: node.width, maxWidth: maxWidth });
     if (width > node.width) {
       try {
@@ -767,7 +847,8 @@ class CanvasAutoFitPlugin extends Plugin {
     }
 
     let measured = measureContent(node, padding, maxHeight);
-    if (!measured) return null;
+    if (!measured) return why('could not measure: content not rendered yet');
+    if (diag) diag.hOverflow = measured.hOverflow;
 
     // Text still running past the edge gets more room, once.
     const wider = widthForNode({
@@ -777,7 +858,7 @@ class CanvasAutoFitPlugin extends Plugin {
       hOverflow: measured.hOverflow,
       padding: padding,
     });
-    if (wider === null) return null; // clipped even at the cap: stay unfitted
+    if (wider === null) return why('clipped even at the max width'); // stay unfitted
     if (wider > width) {
       width = wider;
       try {
@@ -787,34 +868,40 @@ class CanvasAutoFitPlugin extends Plugin {
       }
       await nextFrame(win);
       measured = measureContent(node, padding, maxHeight);
-      if (!measured) return null;
-      if (measured.hOverflow > 2) return null; // still clipped: not done
+      if (!measured) return why('could not measure after widening');
+      if (measured.hOverflow > 2) return why('still clipped after widening');
     }
 
-    if (measured.fits) return { width: width, height: node.height };
+    if (measured.fits) {
+      if (diag) diag.reason = 'text already fits';
+      return { width: width, height: node.height };
+    }
     return { width: width, height: measured.height || node.height };
   }
 
   /** Re-read the canvas and pull apart anything Obsidian left overlapping. */
-  separateUntilClean(canvas) {
+  separateUntilClean(canvas, report) {
     const gap = Number(this.settings.gap) || DEFAULTS.gap;
     const groupPadding = Number(this.settings.groupPadding) || DEFAULTS.groupPadding;
     for (let round = 0; round < 3; round++) {
       const fresh = canvas.getData();
       if (!fresh || !Array.isArray(fresh.nodes)) return;
-      if (findOverlaps(fresh, 1).length === 0) return;
+      const found = findOverlaps(fresh, 1).length;
+      if (report) report.rounds.push(found);
+      if (found === 0) return;
       const fix = separate(fresh, { gap: gap, groupPadding: groupPadding });
       if (!fix.changed) return;
       if (applyChanges(canvas, fix.changes) === 0) return;
     }
   }
 
-  async runPass(view) {
+  async runPass(view, trigger) {
     if (!this.settings.enabled) return;
     const canvas = view && view.canvas;
     if (!canvas || !canvas.nodes || typeof canvas.getData !== 'function') return;
     if (view.__cafApplying) return;
     view.__cafApplying = true;
+    const startedAt = Date.now();
     try {
       const data = canvas.getData();
       if (!data || !Array.isArray(data.nodes)) return;
@@ -824,13 +911,50 @@ class CanvasAutoFitPlugin extends Plugin {
         state = new Map();
         this.fitted.set(view, state);
       }
+
+      // ---- diagnostics only: this changes no behaviour ----
+      const report = view.__cafReport || (view.__cafReport = { attempts: 0, rounds: [], firstMeasurableMs: null, nodes: [] });
+      this.lastReportView = view;
+      report.attempts += 1;
+      report.lastTrigger = trigger || 'change';
+      report.rounds = [];
+      const entries = new Map();
+      for (const raw of data.nodes) {
+        const entry = {
+          id: raw.id,
+          type: raw.type || '',
+          status: 'skipped',
+          reason: '',
+          before: { x: raw.x, y: raw.y, width: raw.width, height: raw.height },
+          after: null,
+        };
+        if (raw.type === 'group') entry.reason = 'group, used as a container';
+        else if (!isEligible(raw)) entry.reason = 'not a text or note node';
+        entries.set(raw.id, entry);
+      }
+      const selected = selectForMeasure(data, state);
+      const selectedIds = new Set(selected.map((n) => n.id));
+      for (const entry of entries.values()) {
+        if (!entry.reason && !selectedIds.has(entry.id)) entry.reason = 'text unchanged since its last fit';
+      }
+      // -----------------------------------------------------
+
       const sizes = new Map();
-      for (const raw of selectForMeasure(data, state)) {
+      let measurable = 0;
+      for (const raw of selected) {
         const node = canvas.nodes.get(raw.id);
         if (!node) continue;
-        const size = await this.desiredSize(node);
-        if (size) sizes.set(raw.id, size);
+        const diag = entries.get(raw.id);
+        const size = await this.desiredSize(node, diag);
+        if (size) {
+          sizes.set(raw.id, size);
+          measurable += 1;
+        }
       }
+      if (report.firstMeasurableMs === null && measurable > 0) {
+        report.firstMeasurableMs = Date.now() - (view.__cafKickAt || startedAt);
+      }
+      report.nodes = Array.from(entries.values());
       const before = snapshotOf(data);
       const plan = planFit(data, {
         symmetry: !!this.settings.symmetry,
@@ -838,7 +962,11 @@ class CanvasAutoFitPlugin extends Plugin {
         groupPadding: Number(this.settings.groupPadding) || DEFAULTS.groupPadding,
         desired: (n) => sizes.get(n.id) || null,
       });
-      if (!plan.changed) return;
+      if (!plan.changed) {
+        report.lastDuration = Date.now() - startedAt;
+        console.log('Canvas Auto-Fit pass', report.lastTrigger, 'attempt', report.attempts, '- nothing to change,', report.lastDuration + 'ms');
+        return;
+      }
       const applied = applyChanges(canvas, plan.changes);
       const moved = new Map(plan.changes.map((box) => [box.id, box]));
       for (const raw of data.nodes) {
@@ -847,8 +975,21 @@ class CanvasAutoFitPlugin extends Plugin {
         const box = moved.get(raw.id);
         recordFit(state, raw, box ? { width: box.width, height: box.height } : size);
       }
+      for (const box of plan.changes) {
+        const entry = entries.get(box.id);
+        if (!entry) continue;
+        entry.status = 'fitted';
+        entry.reason = sizes.has(box.id) ? '' : 'moved to make room';
+        entry.after = { x: box.x, y: box.y, width: box.width, height: box.height };
+      }
+      for (const entry of entries.values()) {
+        if (entry.status === 'fitted') continue;
+        if (entry.reason) continue;
+        entry.reason = sizes.has(entry.id) ? 'needs no growth at this width' : 'nothing measured';
+      }
+      report.nodes = Array.from(entries.values());
       if (applied > 0) {
-        this.separateUntilClean(canvas);
+        this.separateUntilClean(canvas, report);
         const persisted = canvas.getData();
         const leftovers = findOverlaps(persisted, 1);
         if (leftovers.length > 0) {
@@ -873,6 +1014,11 @@ class CanvasAutoFitPlugin extends Plugin {
         if (typeof canvas.requestSave === 'function') canvas.requestSave();
         pushHistory(canvas);
       }
+      report.lastDuration = Date.now() - startedAt;
+      const fitted = report.nodes.filter((n) => n.status === 'fitted').length;
+      console.log('Canvas Auto-Fit pass', report.lastTrigger, 'attempt', report.attempts,
+        '- fitted', fitted, 'of', report.nodes.length, '-', report.lastDuration + 'ms',
+        '- verify rounds', report.rounds.join('/') || 'none');
     } catch (e) {
       console.error('Canvas Auto-Fit: pass failed', e);
     } finally {
@@ -964,6 +1110,7 @@ module.exports.__test = {
   growGroups: growGroups,
   isEligible: isEligible,
   findOverlaps: findOverlaps,
+  formatReport: formatReport,
   snapshotOf: snapshotOf,
   restorePlan: restorePlan,
   chooseWidth: chooseWidth,

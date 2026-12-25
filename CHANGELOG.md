@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.6
+
+Diagnostic build. No behaviour change: nothing about fitting, widening or
+separation is different from 1.0.5.
+
+- New command "Show last auto-fit report": a panel listing every node on the
+  canvas with its type, whether it was fitted or skipped, the reason when it was
+  skipped, the size and position before and after, plus a summary line (nodes
+  found, fitted, skipped), how many passes ran and why, how long the first
+  measurable content took to appear, and how many overlapping pairs each verify
+  round found.
+- The same pass information is logged to the developer console.
+
 ## 1.0.5
 
 - A fit can no longer leave a damaged canvas. Before writing, the plugin keeps a
