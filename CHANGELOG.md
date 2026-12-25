@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.0.5
+
+- A fit can no longer leave a damaged canvas. Before writing, the plugin keeps a
+  snapshot; after writing it re-reads what Obsidian actually stored and, if any
+  two boxes still intersect, it puts the whole canvas back and says so once.
+- Separation now keeps sweeping until a sweep changes nothing, bounded by the
+  number of boxes instead of a fixed guess, so crowded canvases converge.
+- New command: "Undo last auto-fit on this canvas" - restores the exact sizes
+  and positions from before the last fit, without relying on Obsidian's undo.
+- Clipped Arabic text: scrollWidth does not see overflow on the left in RTL, so
+  the plugin now also compares the inner boxes with the content box.
+
+## 1.0.4
+
+- No clipped text. After fitting, the plugin compares the content's scrollWidth
+  with its clientWidth; anything still running past the edge gets more width,
+  up to the max width. A node that is still clipped at the cap counts as
+  unfitted and is never recorded as done.
+- Long unbreakable runs (file names, URLs, code tokens) are allowed to wrap
+  inside the node instead of being cut off, via styles.css.
+
 ## 1.0.3
 
 - Width: a node now takes the narrowest width that shows its text on one line,

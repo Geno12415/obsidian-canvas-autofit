@@ -28,7 +28,7 @@ never its text and never a file on disk.
 | Margin inside groups | 24 | Room a group keeps around the nodes inside it. |
 | Max height | 4000 | A node never grows taller than this. |
 
-One undo puts the canvas back the way it was before a fit.
+One undo puts the canvas back the way it was before a fit. If Obsidian's undo is not enough, the command **Undo last auto-fit on this canvas** restores the sizes and positions from before the last fit.
 
 ## Install with BRAT
 

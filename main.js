@@ -11,7 +11,7 @@
  */
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice } = require('obsidian');
 
 const DEFAULTS = {
   enabled: true,
@@ -224,7 +224,10 @@ function applySymmetry(bucket) {
 function resolveOverlaps(bucket, gap) {
   const list = bucket.slice().sort((a, b) => a.y - b.y || a.x - b.x || (a.id < b.id ? -1 : 1));
   let moved = false;
-  for (let iter = 0; iter < 60; iter++) {
+  // Bound the sweeps by the number of boxes, not by a fixed guess: a crowded
+  // canvas needs more sweeps, and a sweep that changes nothing ends the loop.
+  const limit = Math.max(60, list.length * list.length * 2);
+  for (let iter = 0; iter < limit; iter++) {
     let any = false;
     for (let i = 0; i < list.length; i++) {
       for (let j = i + 1; j < list.length; j++) {
@@ -316,6 +319,21 @@ function chooseWidth(opts) {
   return Math.max(Math.min(current, maxWidth), Math.min(natural, maxWidth));
 }
 
+/**
+ * The width to set: the natural width, plus room for any text still running
+ * past the edge. null means the node is clipped even at the cap and must count
+ * as unfitted rather than be recorded as done.
+ */
+function widthForNode(opts) {
+  const o = opts || {};
+  const maxWidth = Math.max(120, Number(o.maxWidth) || DEFAULTS.maxWidth);
+  const base = chooseWidth({ natural: o.natural, current: o.current, maxWidth: maxWidth });
+  const hOverflow = Math.max(0, Number(o.hOverflow) || 0);
+  if (hOverflow <= 2) return base;
+  if (base >= maxWidth) return null;
+  return Math.min(maxWidth, base + hOverflow + (Number(o.padding) || 0));
+}
+
 /** Overlaps and group margins only: used to clean up after a write. */
 function separate(data, opts) {
   const o = Object.assign({}, DEFAULTS, opts || {}, { symmetry: false });
@@ -326,6 +344,27 @@ function separate(data, opts) {
     maxHeight: o.maxHeight,
     desired: () => null,
   });
+}
+
+/** Geometry of every node, for putting the canvas back exactly as it was. */
+function snapshotOf(data) {
+  return {
+    nodes: ((data && data.nodes) || []).map((n) => ({ id: n.id, x: n.x, y: n.y, width: n.width, height: n.height })),
+  };
+}
+
+/** The changes that put the live canvas back to a snapshot. */
+function restorePlan(snapshot, current) {
+  const live = new Map(((current && current.nodes) || []).map((n) => [n.id, n]));
+  const changes = [];
+  for (const saved of (snapshot && snapshot.nodes) || []) {
+    const n = live.get(saved.id);
+    if (!n) continue;
+    if (n.x !== saved.x || n.y !== saved.y || n.width !== saved.width || n.height !== saved.height) {
+      changes.push({ id: saved.id, x: saved.x, y: saved.y, width: saved.width, height: saved.height });
+    }
+  }
+  return changes;
 }
 
 /**
@@ -434,15 +473,35 @@ function measureContent(node, padding, maxHeight) {
     if (found) parts.push(found);
   }
   let tallest = 0;
-  for (const part of parts) tallest = Math.max(tallest, part.scrollHeight || 0);
+  let widest = 0;
+  for (const part of parts) {
+    tallest = Math.max(tallest, part.scrollHeight || 0);
+    widest = Math.max(widest, part.scrollWidth || 0);
+  }
   // Grow by the amount the text overflows, and by nothing else. A node whose
-  // text already fits returns null, so a second pass can never add to it.
+  // text already fits returns {fits}, so a second pass can never add to it.
   const overflow = tallest - content.clientHeight;
   if (!isFinite(overflow)) return null;
-  if (overflow <= 2) return { fits: true };
+  // Text running past the right edge is clipped, whatever the height says.
+  // In RTL the text runs off to the left, where scrollWidth does not see it,
+  // so compare the inner boxes with the content box as well.
+  let protrude = 0;
+  try {
+    const box = content.getBoundingClientRect();
+    for (const part of parts) {
+      const r = part.getBoundingClientRect();
+      if (!r.width || !box.width) continue;
+      protrude = Math.max(protrude, Math.ceil(r.right - box.right), Math.ceil(box.left - r.left));
+    }
+  } catch (e) {
+    protrude = 0;
+  }
+  const hOverflow = Math.max(0, Math.ceil(widest - content.clientWidth), protrude > 4 ? protrude : 0);
+  if (overflow <= 2 && hOverflow <= 2) return { fits: true, hOverflow: 0 };
+  if (overflow <= 2) return { fits: false, hOverflow: hOverflow, height: node.height };
   const height = Math.ceil(Math.min(node.height + overflow + padding, maxHeight));
-  if (!isFinite(height) || height <= node.height) return null;
-  return { height: height, overflow: overflow };
+  if (!isFinite(height) || height <= node.height) return { fits: false, hOverflow: hOverflow, height: node.height };
+  return { height: height, overflow: overflow, hOverflow: hOverflow, fits: false };
 }
 
 /**
@@ -532,11 +591,23 @@ class CanvasAutoFitPlugin extends Plugin {
     this.addSettingTab(new CanvasAutoFitSettingTab(this.app, this));
     this.states = new Map();
     this.timers = new Map();
+    this.lastFit = new Map();
 
     this.app.workspace.onLayoutReady(() => this.attachAll());
     this.registerEvent(this.app.workspace.on('layout-change', () => this.attachAll()));
     this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.attachAll()));
     this.registerEvent(this.app.workspace.on('file-open', () => this.attachAll()));
+
+    this.addCommand({
+      id: 'undo-last-fit',
+      name: 'Undo last auto-fit on this canvas',
+      checkCallback: (checking) => {
+        const view = this.activeCanvasView();
+        if (!view || !this.lastFit || !this.lastFit.has(view)) return false;
+        if (!checking) this.undoLastFit(view);
+        return true;
+      },
+    });
 
     this.addCommand({
       id: 'run-now',
@@ -560,6 +631,22 @@ class CanvasAutoFitPlugin extends Plugin {
       for (const timers of this.kicks.values()) for (const t of timers) clearTimeout(t);
       this.kicks.clear();
     }
+  }
+
+  /** Put the canvas back to the sizes and positions from before the last fit. */
+  undoLastFit(view) {
+    const canvas = view && view.canvas;
+    const snapshot = this.lastFit && this.lastFit.get(view);
+    if (!canvas || !snapshot) return false;
+    const current = canvas.getData();
+    const back = restorePlan(snapshot, current);
+    if (back.length > 0) applyChanges(canvas, back);
+    if (typeof canvas.requestSave === 'function') canvas.requestSave();
+    pushHistory(canvas);
+    this.lastFit.delete(view);
+    const state = this.fitted && this.fitted.get(view);
+    if (state) state.clear();
+    return true;
   }
 
   activeCanvasView() {
@@ -669,7 +756,7 @@ class CanvasAutoFitPlugin extends Plugin {
 
     // Width first: the narrowest width that shows the text on one line, capped.
     const natural = this.settings.widen ? naturalWidthOf(node, padding) : 0;
-    const width = chooseWidth({ natural: natural, current: node.width, maxWidth: maxWidth });
+    let width = chooseWidth({ natural: natural, current: node.width, maxWidth: maxWidth });
     if (width > node.width) {
       try {
         if (typeof node.resize === 'function') node.resize({ width: width, height: node.height });
@@ -679,10 +766,33 @@ class CanvasAutoFitPlugin extends Plugin {
       await nextFrame(win);
     }
 
-    // Then the height that shows the text at that width.
-    const measured = measureContent(node, padding, maxHeight);
-    if (!measured || measured.fits) return { width: width, height: node.height };
-    return { width: width, height: measured.height };
+    let measured = measureContent(node, padding, maxHeight);
+    if (!measured) return null;
+
+    // Text still running past the edge gets more room, once.
+    const wider = widthForNode({
+      natural: natural,
+      current: width,
+      maxWidth: maxWidth,
+      hOverflow: measured.hOverflow,
+      padding: padding,
+    });
+    if (wider === null) return null; // clipped even at the cap: stay unfitted
+    if (wider > width) {
+      width = wider;
+      try {
+        if (typeof node.resize === 'function') node.resize({ width: width, height: node.height });
+      } catch (e) {
+        /* the height pass below still runs */
+      }
+      await nextFrame(win);
+      measured = measureContent(node, padding, maxHeight);
+      if (!measured) return null;
+      if (measured.hOverflow > 2) return null; // still clipped: not done
+    }
+
+    if (measured.fits) return { width: width, height: node.height };
+    return { width: width, height: measured.height || node.height };
   }
 
   /** Re-read the canvas and pull apart anything Obsidian left overlapping. */
@@ -721,6 +831,7 @@ class CanvasAutoFitPlugin extends Plugin {
         const size = await this.desiredSize(node);
         if (size) sizes.set(raw.id, size);
       }
+      const before = snapshotOf(data);
       const plan = planFit(data, {
         symmetry: !!this.settings.symmetry,
         gap: Number(this.settings.gap) || DEFAULTS.gap,
@@ -738,6 +849,27 @@ class CanvasAutoFitPlugin extends Plugin {
       }
       if (applied > 0) {
         this.separateUntilClean(canvas);
+        const persisted = canvas.getData();
+        const leftovers = findOverlaps(persisted, 1);
+        if (leftovers.length > 0) {
+          // Never leave the canvas worse than it was: put it back and forget
+          // the record for this canvas so a later pass can try again.
+          const back = restorePlan(before, persisted);
+          if (back.length > 0) applyChanges(canvas, back);
+          if (typeof canvas.requestSave === 'function') canvas.requestSave();
+          state.clear();
+          console.warn('Canvas Auto-Fit: fit reverted, ' + leftovers.length + ' overlapping pair(s) left');
+          if (!view.__cafNotified) {
+            view.__cafNotified = true;
+            try {
+              new Notice('Canvas Auto-Fit left this canvas unchanged: it could not fit it without boxes overlapping.');
+            } catch (e) {
+              /* no notice available */
+            }
+          }
+          return;
+        }
+        this.lastFit.set(view, before);
         if (typeof canvas.requestSave === 'function') canvas.requestSave();
         pushHistory(canvas);
       }
@@ -832,7 +964,10 @@ module.exports.__test = {
   growGroups: growGroups,
   isEligible: isEligible,
   findOverlaps: findOverlaps,
+  snapshotOf: snapshotOf,
+  restorePlan: restorePlan,
   chooseWidth: chooseWidth,
+  widthForNode: widthForNode,
   separate: separate,
   textSignature: textSignature,
   selectForMeasure: selectForMeasure,
