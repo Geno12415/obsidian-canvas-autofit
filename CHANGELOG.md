@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.0.11
+
+Diagnostics only. The fitting code is unchanged from 1.0.10.
+
+- The report can no longer confuse "the fit ran and wrote nothing" with "the fit
+  never ran". It now opens with the plugin version, the Obsidian app version on
+  its own line (not only the API version), the platform (mobile or desktop), the
+  time the plugin loaded, how many fit attempts there were, and the last attempt
+  with its time, outcome (WROTE / RAN / SKIPPED / FAILED), reason, duration and
+  file.
+- A pass that stops early now records why: no canvas object, the pane has no
+  width yet, no nodes loaded, a node was being edited, the canvas changed while
+  measuring, or the plugin is switched off.
+- A pass that throws records the error instead of failing silently.
+- Hooking the canvas save (used to notice text edits) is now guarded: if the
+  canvas will not take the hook, the reason is recorded and the fit still runs.
+  Before, an exception there meant no fit ran at all and nothing was reported.
+- New live probe in the report: how many nodes the canvas has, the pane width,
+  which of the canvas/markdown class names exist in this app and how many of
+  each, the real class chain of one text node, and a live measurement of that
+  node (its height at its current width, or COULD NOT BE MEASURED with the
+  shell height, content height, rendered block count and markdown length).
+- "Run auto-fit on the active canvas now" says which case it hit: nodes resized,
+  everything already fits, or the fit did not run and why.
+
 ## 1.0.10
 
 This release throws away the old measurement code and rebuilds the core on a

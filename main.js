@@ -12,7 +12,21 @@
  */
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice, Modal, MarkdownRenderer, Component } = require('obsidian');
+const obsidian = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, Modal, MarkdownRenderer, Component, Platform } = obsidian;
+const apiVersion = obsidian.apiVersion || 'unknown';
+
+// The app version, not the API version: this is the build he is actually running.
+function appVersionOf(app) {
+  try { if (app && app.version) return String(app.version); } catch (e) { /* keep looking */ }
+  try { if (app && app.manifest && app.manifest.version) return String(app.manifest.version); } catch (e) { /* keep looking */ }
+  try {
+    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    const m = /Obsidian\/([\d.]+)/.exec(ua);
+    if (m) return m[1];
+  } catch (e) { /* keep looking */ }
+  return 'unknown';
+}
 
 const DEFAULTS = {
   enabled: true,
@@ -69,7 +83,18 @@ async function measure(env, view, markdown, sourcePath, width) {
     for (const el of leaf.querySelectorAll('table, pre, mjx-container, img')) {
       overflowX = Math.max(overflowX, el.scrollWidth - leaf.clientWidth);
     }
-    return outer.offsetHeight > 0 ? { height: outer.offsetHeight, overflowX: Math.max(0, overflowX) } : null;
+    if (outer.offsetHeight > 0) return { height: outer.offsetHeight, overflowX: Math.max(0, overflowX) };
+    // keep the reason, so a report can say why nothing could be measured
+    env.__cafLastMeasureFail = {
+      at: Date.now(),
+      width: width,
+      markdownChars: String(markdown || '').length,
+      shellHeight: outer.offsetHeight,
+      contentHeight: leaf.offsetHeight,
+      children: leaf.childElementCount,
+      shellClass: outer.className,
+    };
+    return null;
   } finally {
     component.unload();
     outer.remove();
@@ -249,10 +274,14 @@ function write(canvas, changes) {
   if (canvas.requestPushHistory && typeof canvas.requestPushHistory.run === 'function') canvas.requestPushHistory.run();
 }
 
-async function runPass(env, view, cfg) {
+async function runPass(env, view, cfg, why) {
+  const note = typeof why === 'function' ? why : () => {};
   const canvas = view.canvas;
-  if (!canvas || !view.containerEl.offsetWidth) return null;
-  if (Array.from(canvas.nodes.values()).some((n) => n.isEditing)) return null;
+  if (!canvas) return note('there is no canvas object on this view');
+  if (!view.containerEl.offsetWidth) return note('the canvas pane has no width yet (hidden tab or still loading)');
+  if (!canvas.nodes || !canvas.nodes.size) return note('the canvas has no nodes loaded yet');
+  if (Array.from(canvas.nodes.values()).some((n) => n.isEditing)) return note('a node was being edited');
+  const startedAt = Date.now();
   const before = canvas.getData().nodes;
   const memo = new Map(); // lives for this pass only
 
@@ -264,8 +293,9 @@ async function runPass(env, view, cfg) {
     return memo.get(key);
   }, cfg);
   // the user may have moved something while we were measuring
-  if (JSON.stringify(canvas.getData().nodes) !== JSON.stringify(before)) return null;
+  if (JSON.stringify(canvas.getData().nodes) !== JSON.stringify(before)) return note('the canvas changed while it was being measured');
   write(canvas, result.changes);
+  result.report.ms = Date.now() - startedAt;
   result.report.undo = {
     path: view.file && view.file.path,
     nodes: result.changes.map((b) => {
@@ -282,15 +312,43 @@ function install(plugin, env, cfg) {
   const textOf = (view) => JSON.stringify(view.canvas.getData().nodes.map((n) => [n.id, n.text || n.file]));
 
 
+  const record = (view, outcome, reason, extra) => {
+    const st = plugin.status || (plugin.status = {});
+    st.last = Object.assign({
+      at: Date.now(),
+      outcome: outcome,
+      reason: reason || '',
+      path: (view && view.file && view.file.path) || '',
+    }, extra || {});
+    if (outcome !== 'skipped') st.attempts = (st.attempts || 0) + 1;
+  };
+
   const run = async (view) => {
-    if (!getCfg().enabled) return null;
+    const cfgNow = getCfg();
+    if (!cfgNow.enabled) { record(view, 'skipped', 'the plugin is switched off in settings'); return null; }
     if (busy.has(view)) return later(view);
     busy.add(view);
+    const started = Date.now();
+    let reason = '';
     try {
-      const report = await runPass(env, view, getCfg());
-      if (report && plugin.reports) plugin.reports.set(view, report);
-      if (!report && view.containerEl.offsetWidth) later(view); // hidden panes are not polled
-      return report;
+      const report = await runPass(env, view, cfgNow, (r) => { reason = r; return null; });
+      const ms = Date.now() - started;
+      if (report) {
+        if (plugin.reports) plugin.reports.set(view, report);
+        const wrote = report.undo ? report.undo.nodes.length : 0;
+        record(view, wrote ? 'wrote' : 'ran', wrote ? wrote + ' node(s) written' : 'nothing needed changing', { ms: ms });
+        return report;
+      }
+      record(view, 'skipped', reason || 'the pass could not run', { ms: ms });
+      if (view.containerEl.offsetWidth) later(view); // hidden panes are not polled
+      return null;
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      record(view, 'failed', msg, { ms: Date.now() - started });
+      if (plugin.status) {
+        plugin.status.errors = (plugin.status.errors || []).concat([String((e && (e.stack || e.message)) || e).slice(0, 600)]);
+      }
+      return null;
     } finally { busy.delete(view); }
   };
   const later = (view) => {
@@ -311,14 +369,21 @@ function install(plugin, env, cfg) {
     if (!view.__cafWrapped) {
       view.__cafWrapped = true;
       const canvas = view.canvas, original = canvas.requestSave;
-      canvas.requestSave = function (...args) {
-        const out = original.apply(this, args);
-        const s = seen.get(view), t = textOf(view);
-        if (s && s.text !== t) { s.text = t; later(view); } // text changed; moves and resizes are ignored
-        return out;
-
-      };
-      plugin.register(() => { canvas.requestSave = original; clearTimeout(timers.get(view)); delete view.__cafWrapped; });
+      try {
+        canvas.requestSave = function (...args) {
+          const out = original.apply(this, args);
+          const s = seen.get(view), t = textOf(view);
+          if (s && s.text !== t) { s.text = t; later(view); } // text changed; moves and resizes are ignored
+          return out;
+        };
+        plugin.register(() => {
+          try { canvas.requestSave = original; } catch (e) { /* nothing to restore */ }
+          clearTimeout(timers.get(view));
+          delete view.__cafWrapped;
+        });
+      } catch (e) {
+        if (plugin.status) plugin.status.hookError = String((e && e.message) || e);
+      }
     }
     run(view);
   };
@@ -478,19 +543,123 @@ function findOverlaps(nodes, tol) {
   return pairs;
 }
 
+// ---------- 4b. PROBE: what this Obsidian actually renders ----------
+// The measuring shell below copies canvas class names from memory. This reads the
+// real ones off the open canvas so a report can say whether the guess still holds.
+function chainOf(el, depth) {
+  const parts = [];
+  let cur = el;
+  for (let i = 0; i < (depth || 6) && cur && cur.tagName; i++) {
+    const cls = typeof cur.className === 'string' ? cur.className.trim().split(/\s+/).filter(Boolean).join('.') : '';
+    parts.push(cur.tagName.toLowerCase() + (cls ? '.' + cls : ''));
+    cur = cur.firstElementChild;
+  }
+  return parts.join(' > ');
+}
+
+async function probe(env, view) {
+  const out = { at: Date.now(), path: (view.file && view.file.path) || '', paneWidth: 0, nodes: -1, shell: {}, sample: null, measure: null };
+  try { out.paneWidth = view.containerEl.offsetWidth; } catch (e) { out.paneWidth = -1; }
+  try { out.nodes = view.canvas && view.canvas.nodes ? view.canvas.nodes.size : -1; } catch (e) { out.nodes = -1; }
+  const sel = {
+    'canvas-node': '.canvas-node',
+    'canvas-node-container': '.canvas-node-container',
+    'canvas-node-content': '.canvas-node-content',
+    'markdown-embed-content': '.markdown-embed-content',
+    'markdown-preview-view': '.markdown-preview-view',
+    'markdown-preview-sizer': '.markdown-preview-sizer',
+  };
+  for (const k of Object.keys(sel)) {
+    try { out.shell[k] = view.containerEl.querySelectorAll(sel[k]).length; } catch (e) { out.shell[k] = -1; }
+  }
+  let first = null;
+  try {
+    const all = Array.from(view.canvas.nodes.values());
+    first = all.find((n) => { try { return n.getData && n.getData().type === 'text'; } catch (e) { return false; } }) || all[0] || null;
+    if (first && first.nodeEl) {
+      const content = first.nodeEl.querySelector('.canvas-node-content');
+      out.sample = {
+        id: first.id,
+        outer: String(first.nodeEl.className || ''),
+        content: content ? String(content.className || '') : '(no .canvas-node-content found)',
+        chain: chainOf(first.nodeEl, 6),
+      };
+    } else {
+      out.sample = { error: 'no node element is mounted on this canvas' };
+    }
+  } catch (e) {
+    out.sample = { error: String((e && e.message) || e) };
+  }
+  try {
+    if (first && first.getData) {
+      const data = first.getData();
+      const src = await sourceOf(env, data);
+      if (src) {
+        const m = await measure(env, view, src.markdown, src.path, data.width);
+        out.measure = { id: data.id, width: data.width, height: m ? m.height : null };
+      }
+    }
+  } catch (e) {
+    out.measure = { id: '', width: 0, height: null, error: String((e && e.message) || e) };
+  }
+  if (out.measure && out.measure.height === null && env.__cafLastMeasureFail) out.measureFail = env.__cafLastMeasureFail;
+  return out;
+}
+
 // ---------- 5. REPORT ----------
 
-function formatReport(report) {
-  const r = report || {};
-  const rows = (r.rows || []).slice();
-  const wrote = rows.filter((x) => x.wrote).length;
+const clock = (ms) => (ms ? new Date(ms).toLocaleTimeString() : '?');
+
+// `status` is the plugin's own record of whether a fit ever ran, and what the
+// open canvas actually looks like. A fit that wrote nothing and a fit that never
+// started must never read the same.
+function formatReport(report, status) {
+  const st = status || {};
   const lines = [];
-  lines.push('Canvas Auto-Fit report');
+  lines.push('Canvas Auto-Fit ' + (st.version || '?'));
+  lines.push('Obsidian app version: ' + (st.appVersion || 'unknown'));
+  lines.push('Obsidian API version: ' + (st.apiVersion || 'unknown') + '  ·  platform: ' + (st.platform || 'unknown'));
+  lines.push('plugin loaded ' + clock(st.loadedAt) + '  ·  ' + (st.attempts || 0) + ' fit attempt(s) this session');
+  if (st.last) {
+    lines.push('last attempt ' + clock(st.last.at) + '  ·  ' + String(st.last.outcome || '?').toUpperCase() +
+      (st.last.ms != null ? '  ·  ' + st.last.ms + ' ms' : '') +
+      (st.last.reason ? '  ·  ' + st.last.reason : '') +
+      (st.last.path ? '  ·  ' + st.last.path : ''));
+  } else {
+    lines.push('last attempt: NONE since the plugin loaded');
+  }
+  if (st.hookError) lines.push('could not hook canvas saves: ' + st.hookError + ' (the fit still runs; typing will not re-trigger it)');
+  if (st.errors && st.errors.length) lines.push('last error: ' + st.errors[st.errors.length - 1]);
+
+  const pr = st.probe;
+  if (pr) {
+    lines.push('');
+    lines.push('canvas now: ' + (pr.nodes >= 0 ? pr.nodes + ' nodes' : 'canvas not readable') + '  ·  pane ' + pr.paneWidth + ' px' + (pr.path ? '  ·  ' + pr.path : ''));
+    if (pr.shell) lines.push('classes found here: ' + Object.keys(pr.shell).map((k) => '.' + k + '=' + pr.shell[k]).join('  '));
+    if (pr.sample && pr.sample.chain) lines.push('one real node: ' + pr.sample.chain);
+    if (pr.sample && pr.sample.error) lines.push('could not read a real node: ' + pr.sample.error);
+    if (pr.measure) {
+      lines.push('measure test: ' + (pr.measure.id || '?') + ' at ' + pr.measure.width + ' px -> ' +
+        (pr.measure.height === null ? 'COULD NOT BE MEASURED' + (pr.measure.error ? ' (' + pr.measure.error + ')' : '') : pr.measure.height + ' px high'));
+    }
+    if (pr.measureFail) {
+      lines.push('why measurement failed: shell height ' + pr.measureFail.shellHeight + ', content height ' + pr.measureFail.contentHeight +
+        ', ' + pr.measureFail.children + ' rendered block(s), ' + pr.measureFail.markdownChars + ' characters of markdown, shell "' + pr.measureFail.shellClass + '"');
+    }
+  }
+
+  lines.push('');
+  if (!report) {
+    lines.push('No fit has finished in this session, so there are no per-node rows.');
+    return lines.join('\n');
+  }
+  const rows = (report.rows || []).slice();
+  const wrote = rows.filter((x) => x.wrote).length;
   lines.push('summary: ' + rows.length + ' text/note nodes, ' + wrote + ' written, ' + (rows.length - wrote) + ' untouched');
-  if (r.capped && r.capped.length) lines.push('hit the height cap: ' + r.capped.join(', '));
-  if (r.wide && r.wide.length) lines.push('wider than the max width: ' + r.wide.join(', '));
-  if (r.unmeasured && r.unmeasured.length) lines.push('could not be measured: ' + r.unmeasured.join(', '));
-  lines.push('pass: took ' + (r.ms || 0) + ' ms');
+  if (report.capped && report.capped.length) lines.push('hit the height cap: ' + report.capped.join(', '));
+  if (report.wide && report.wide.length) lines.push('wider than the max width: ' + report.wide.join(', '));
+  if (report.unmeasured && report.unmeasured.length) lines.push('could not be measured: ' + report.unmeasured.join(', '));
+  lines.push('pass: took ' + (report.ms || 0) + ' ms, ' + (report.passes || 1) + ' sweep(s)');
   lines.push('');
   for (const row of rows) {
     const req = row.required ? row.required.width + 'x' + row.required.height : '-';
@@ -533,18 +702,33 @@ class CanvasAutoFitPlugin extends Plugin {
     await this.loadSettings();
     this.addSettingTab(new CanvasAutoFitSettingTab(this.app, this));
     this.reports = new WeakMap();
-    this.core = install(this, { app: this.app, MarkdownRenderer: MarkdownRenderer, Component: Component }, () => this.coreConfig());
+    this.status = { loadedAt: Date.now(), attempts: 0, last: null, hookError: null, errors: [] };
+    this.env = { app: this.app, MarkdownRenderer: MarkdownRenderer, Component: Component };
+    this.core = install(this, this.env, () => this.coreConfig());
 
     this.addCommand({
       id: 'show-report',
       name: 'Show last auto-fit report',
-      callback: () => {
+      callback: async () => {
         const view = this.canvasView();
         const report = view ? this.reports.get(view) : null;
-        new ReportModal(
-          this.app,
-          report ? formatReport(report) : 'No auto-fit has run in this session yet. Open a canvas, wait a moment, then run this again.'
-        ).open();
+        let pr = null;
+        if (view) {
+          try { pr = await probe(this.env, view); } catch (e) { pr = { error: String((e && e.message) || e) }; }
+        }
+        const status = {
+          version: (this.manifest && this.manifest.version) || '?',
+          appVersion: appVersionOf(this.app),
+          apiVersion: apiVersion,
+          platform: (function () { try { return Platform.isMobile ? 'mobile' : 'desktop'; } catch (e) { return 'unknown'; } })(),
+          loadedAt: this.status.loadedAt,
+          attempts: this.status.attempts,
+          last: this.status.last,
+          hookError: this.status.hookError,
+          errors: this.status.errors,
+          probe: pr,
+        };
+        new ReportModal(this.app, formatReport(report, status)).open();
       },
     });
 
@@ -553,10 +737,17 @@ class CanvasAutoFitPlugin extends Plugin {
       name: 'Run auto-fit on the active canvas now',
       callback: async () => {
         const view = this.canvasView();
-        if (!view || !this.core) return;
+        if (!view) { new Notice('Canvas Auto-Fit: no canvas is open.'); return; }
+        if (!this.core) { new Notice('Canvas Auto-Fit: the fitter did not load; check the console.'); return; }
         const report = await this.core.fitNow(view);
-        if (report) this.reports.set(view, report);
-        else new Notice('Canvas Auto-Fit: nothing to fit on this canvas right now.');
+        if (report) {
+          this.reports.set(view, report);
+          const wrote = report.undo ? report.undo.nodes.length : 0;
+          new Notice('Canvas Auto-Fit: ' + (wrote ? wrote + ' node(s) resized.' : 'every node already fits.'));
+          return;
+        }
+        const last = this.status.last;
+        new Notice('Canvas Auto-Fit: the fit did not run' + (last && last.reason ? ' (' + last.reason + ')' : '') + '. Run "Show last auto-fit report" for the details.');
       },
     });
 
