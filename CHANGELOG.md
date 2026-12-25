@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.2
+
+- Fix: opening a canvas now fits it. The open pass ran once, 250 ms after the
+  view appeared, often before Obsidian had rendered the node contents, and
+  nothing tried again. It now retries a few times (0.15s, 0.9s, 2.2s, 4.5s) and
+  also reacts to file-open.
+- Fix: the "already fitted" record is keyed to the node's text only, and a node
+  whose size differs from the recorded one counts as unfitted, so a stale record
+  can no longer block a real fit.
+- Note nodes are re-checked on each pass, because their text lives in a file the
+  canvas data does not carry.
+
 ## 1.0.1
 
 - Fix: a node could keep growing by the padding amount on every pass, because the

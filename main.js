@@ -65,9 +65,14 @@ function selectForMeasure(data, state) {
   const out = [];
   for (const n of (data && data.nodes) || []) {
     if (!isEligible(n)) continue;
-    const sig = textSignature(n);
     const prev = state && state.get ? state.get(n.id) : null;
-    if (prev && prev.sig === sig && n.width >= prev.width && n.height >= prev.height) continue;
+    // A note node's text lives in its file, which the canvas data does not
+    // carry, so it is always measured. Text nodes are skipped only when the
+    // text AND the size are exactly what we last fitted.
+    if (n.type === 'text' && prev) {
+      const sig = textSignature(n);
+      if (prev.sig === sig && n.width === prev.width && n.height === prev.height) continue;
+    }
     out.push(n);
   }
   return out;
@@ -381,7 +386,8 @@ function measureContent(node, padding, maxHeight) {
   // Grow by the amount the text overflows, and by nothing else. A node whose
   // text already fits returns null, so a second pass can never add to it.
   const overflow = tallest - content.clientHeight;
-  if (!isFinite(overflow) || overflow <= 2) return null;
+  if (!isFinite(overflow)) return null;
+  if (overflow <= 2) return { fits: true };
   const height = Math.ceil(Math.min(node.height + overflow + padding, maxHeight));
   if (!isFinite(height) || height <= node.height) return null;
   return { height: height, overflow: overflow };
@@ -449,6 +455,7 @@ class CanvasAutoFitPlugin extends Plugin {
     this.app.workspace.onLayoutReady(() => this.attachAll());
     this.registerEvent(this.app.workspace.on('layout-change', () => this.attachAll()));
     this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.attachAll()));
+    this.registerEvent(this.app.workspace.on('file-open', () => this.attachAll()));
 
     this.addCommand({
       id: 'run-now',
@@ -467,6 +474,11 @@ class CanvasAutoFitPlugin extends Plugin {
     this.states.clear();
     for (const t of this.timers.values()) clearTimeout(t);
     this.timers.clear();
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    if (this.kicks) {
+      for (const timers of this.kicks.values()) for (const t of timers) clearTimeout(t);
+      this.kicks.clear();
+    }
   }
 
   activeCanvasView() {
@@ -483,7 +495,21 @@ class CanvasAutoFitPlugin extends Plugin {
   }
 
   attachAll() {
-    for (const view of this.canvasViews()) this.attach(view);
+    const views = this.canvasViews();
+    for (const view of views) this.attach(view);
+    // A canvas opened a moment ago may still be a deferred leaf with no canvas
+    // object yet. Look again shortly, a bounded number of times.
+    if (views.length === 0) {
+      this.misses = (this.misses || 0) + 1;
+      if (this.misses <= 5 && !this.retryTimer) {
+        this.retryTimer = setTimeout(() => {
+          this.retryTimer = null;
+          this.attachAll();
+        }, 700);
+      }
+    } else {
+      this.misses = 0;
+    }
   }
 
   /** Wrap the canvas's own save/load calls so every change re-fits. */
@@ -512,7 +538,24 @@ class CanvasAutoFitPlugin extends Plugin {
     wrap('requestSave');
     wrap('importData');
     this.states.set(view, state);
-    this.schedule(view, 250);
+    this.kick(view);
+  }
+
+  /**
+   * Opening a canvas renders its nodes after the view exists, so a single pass
+   * can arrive before anything is measurable. Try a few times; a pass that has
+   * nothing to do costs nothing and writes nothing.
+   */
+  kick(view) {
+    if (!this.kicks) this.kicks = new Map();
+    const old = this.kicks.get(view);
+    if (old) for (const t of old) clearTimeout(t);
+    const timers = [150, 900, 2200, 4500].map((delay) =>
+      setTimeout(() => {
+        if (this.kicks && this.kicks.get(view) === timers) this.runPass(view);
+      }, delay)
+    );
+    this.kicks.set(view, timers);
   }
 
   schedule(view, delay) {
@@ -543,6 +586,7 @@ class CanvasAutoFitPlugin extends Plugin {
     const maxHeight = Math.max(200, Number(this.settings.maxHeight) || DEFAULTS.maxHeight);
     const first = measureContent(node, padding, maxHeight);
     if (!first) return null;
+    if (first.fits) return { width: node.width, height: node.height };
     let width = node.width;
     let height = first.height;
     if (this.settings.widen) {
@@ -598,9 +642,12 @@ class CanvasAutoFitPlugin extends Plugin {
       });
       if (!plan.changed) return;
       const applied = applyChanges(canvas, plan.changes);
-      for (const box of plan.changes) {
-        const raw = data.nodes.find((n) => n.id === box.id);
-        if (raw && sizes.has(box.id)) recordFit(state, raw, sizes.get(box.id));
+      const moved = new Map(plan.changes.map((box) => [box.id, box]));
+      for (const raw of data.nodes) {
+        if (!sizes.has(raw.id)) continue;
+        const size = sizes.get(raw.id);
+        const box = moved.get(raw.id);
+        recordFit(state, raw, box ? { width: box.width, height: box.height } : size);
       }
       if (applied > 0) {
         if (typeof canvas.requestSave === 'function') canvas.requestSave();

@@ -1,7 +1,7 @@
 {
   "id": "canvas-auto-fit",
   "name": "Canvas Auto-Fit",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "minAppVersion": "1.4.0",
   "description": "Keeps canvas text and note nodes big enough for their text, evens out rows, and grows groups around what is inside them. Runs by itself.",
   "author": "Geno12415",
