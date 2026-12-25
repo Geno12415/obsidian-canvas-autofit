@@ -1,5 +1,56 @@
 # Changelog
 
+## 1.0.8
+
+- Fix: the "already fitted" record no longer skips measurement. Every text and
+  note node is measured on every pass, and a node is only left alone when its
+  own measurement says nothing overflows. This is why nodes with clipped text
+  kept reporting "text unchanged" and were never fixed.
+- Fix: measurement now waits for the text to exist. Retries at 0.1, 0.3, 0.6,
+  1, 1.5, 2.5, 4 and 6 seconds, stopping at the first pass where every text node
+  is measurable, plus a pass whenever the canvas DOM changes, so a canvas that
+  renders late (a phone taking about a second) is still fitted.
+- The report now says, per node, on which attempt it was measured.
+- Overflow under 4px counts as fitting, so rounding cannot add padding twice.
+- The report's summary now says which pass did the fitting, and whether it was the
+  open pass or a later one.
+
+## 1.0.7
+
+- Fix: the commands were registered with a checkCallback that said no when no
+  canvas was ready, and Obsidian hides a command from the palette in that case,
+  so "Show last auto-fit report" was invisible. All three commands now register
+  with a plain callback and always appear.
+- "Show last auto-fit report" says so plainly when nothing has run yet instead
+  of disappearing.
+- "Undo last auto-fit on this canvas" says when there is nothing to undo.
+- Still a diagnostic build: fitting behaviour is unchanged from 1.0.5.
+
+## 1.0.6
+
+Diagnostic build. No behaviour change: nothing about fitting, widening or
+separation is different from 1.0.5.
+
+- New command "Show last auto-fit report": a panel listing every node on the
+  canvas with its type, whether it was fitted or skipped, the reason when it was
+  skipped, the size and position before and after, plus a summary line (nodes
+  found, fitted, skipped), how many passes ran and why, how long the first
+  measurable content took to appear, and how many overlapping pairs each verify
+  round found.
+- The same pass information is logged to the developer console.
+
+## 1.0.5
+
+- A fit can no longer leave a damaged canvas. Before writing, the plugin keeps a
+  snapshot; after writing it re-reads what Obsidian actually stored and, if any
+  two boxes still intersect, it puts the whole canvas back and says so once.
+- Separation now keeps sweeping until a sweep changes nothing, bounded by the
+  number of boxes instead of a fixed guess, so crowded canvases converge.
+- New command: "Undo last auto-fit on this canvas" - restores the exact sizes
+  and positions from before the last fit, without relying on Obsidian's undo.
+- Clipped Arabic text: scrollWidth does not see overflow on the left in RTL, so
+  the plugin now also compares the inner boxes with the content box.
+
 ## 1.0.4
 
 - No clipped text. After fitting, the plugin compares the content's scrollWidth
