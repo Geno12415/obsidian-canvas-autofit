@@ -26,6 +26,7 @@ never its text and never a file on disk.
 | Widest a node may grow | 640 | Long text widens up to this, then only gets taller. |
 | Space between nodes | 24 | Gap left when one node pushes another aside. |
 | Margin inside groups | 24 | Room a group keeps around the nodes inside it. |
+| Max height | 4000 | A node never grows taller than this. |
 
 One undo puts the canvas back the way it was before a fit.
 

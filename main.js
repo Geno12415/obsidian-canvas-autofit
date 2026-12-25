@@ -137,10 +137,13 @@ function computeParents(nodes, seed) {
       if (!best || area(g) < area(best)) best = g;
     }
     // A node that outgrew its group still belongs to it: the group has to grow
-    // around it rather than let it stick out.
-    if (!best && seed && seed.get(n.id)) {
+    // around it rather than let it stick out, so the smallest group it is still
+    // touching wins over a bigger one that happens to contain its centre.
+    if (seed && seed.get(n.id)) {
       const home = byId.get(seed.get(n.id));
-      if (home && overlapArea(home, n) > area(n) * 0.15) best = home;
+      if (home && overlapArea(home, n) > area(n) * 0.15) {
+        if (!best || area(home) < area(best)) best = home;
+      }
     }
     parent.set(n.id, best ? best.id : null);
   }
@@ -227,15 +230,20 @@ function resolveOverlaps(bucket, gap) {
       for (let j = i + 1; j < list.length; j++) {
         const a = list[i];
         const b = list[j];
-        const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) + gap;
-        const overlapY = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) + gap;
+        const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+        const overlapY = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
         if (overlapX <= 0 || overlapY <= 0) continue;
-        if (overlapX <= overlapY) {
-          if (a.x <= b.x) b.x = round(b.x + overlapX);
-          else a.x = round(a.x + overlapX);
+        // Push along the axis that separates their centres (so a row stays a
+        // row), and place the mover exactly at the other node's far edge plus
+        // the gap.
+        const dx = Math.abs(a.x + a.width / 2 - (b.x + b.width / 2));
+        const dy = Math.abs(a.y + a.height / 2 - (b.y + b.height / 2));
+        if (dx >= dy) {
+          if (a.x <= b.x) b.x = round(a.x + a.width + gap);
+          else a.x = round(b.x + b.width + gap);
         } else {
-          if (a.y <= b.y) b.y = round(b.y + overlapY);
-          else a.y = round(a.y + overlapY);
+          if (a.y <= b.y) b.y = round(a.y + a.height + gap);
+          else a.y = round(b.y + b.height + gap);
         }
         any = true;
         moved = true;
@@ -274,6 +282,50 @@ function growGroups(nodes, groupPadding, parentMap) {
     }
   }
   return touched;
+}
+
+function rectsIntersect(a, b, tolerance) {
+  const t = tolerance || 0;
+  const x = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const y = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return x > t && y > t;
+}
+
+/** Every pair of nodes whose rectangles still intersect. Groups are containers. */
+function findOverlaps(data, tolerance) {
+  const nodes = ((data && data.nodes) || []).filter((n) => n && !isGroup(n));
+  const pairs = [];
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      if (rectsIntersect(nodes[i], nodes[j], tolerance)) pairs.push([nodes[i].id, nodes[j].id]);
+    }
+  }
+  return pairs;
+}
+
+/**
+ * The width a node should take: the narrowest width that shows its text on one
+ * line, never narrower than it is now (grow only), never wider than the cap.
+ */
+function chooseWidth(opts) {
+  const o = opts || {};
+  const current = Math.max(0, Number(o.current) || 0);
+  const maxWidth = Math.max(120, Number(o.maxWidth) || DEFAULTS.maxWidth);
+  const natural = Math.ceil(Number(o.natural) || 0);
+  if (!isFinite(natural) || natural <= 0) return Math.min(current, maxWidth);
+  return Math.max(Math.min(current, maxWidth), Math.min(natural, maxWidth));
+}
+
+/** Overlaps and group margins only: used to clean up after a write. */
+function separate(data, opts) {
+  const o = Object.assign({}, DEFAULTS, opts || {}, { symmetry: false });
+  return planFit(data, {
+    symmetry: false,
+    gap: o.gap,
+    groupPadding: o.groupPadding,
+    maxHeight: o.maxHeight,
+    desired: () => null,
+  });
 }
 
 /**
@@ -391,6 +443,35 @@ function measureContent(node, padding, maxHeight) {
   const height = Math.ceil(Math.min(node.height + overflow + padding, maxHeight));
   if (!isFinite(height) || height <= node.height) return null;
   return { height: height, overflow: overflow };
+}
+
+/**
+ * How wide the node's text would be on one line, in canvas units. Measured by
+ * turning wrapping off for one read, then putting the style back.
+ */
+function naturalWidthOf(node, padding) {
+  const el = canvasNodeEl(node);
+  if (!el) return 0;
+  const content = contentBoxOf(el);
+  if (!content) return 0;
+  const inner =
+    content.querySelector('.markdown-preview-sizer') ||
+    content.querySelector('.cm-content') ||
+    content.querySelector('.markdown-embed-content') ||
+    content;
+  const previous = inner.style.whiteSpace;
+  let widest = 0;
+  try {
+    inner.style.whiteSpace = 'pre';
+    widest = inner.scrollWidth || 0;
+  } catch (e) {
+    widest = 0;
+  } finally {
+    inner.style.whiteSpace = previous;
+  }
+  if (!isFinite(widest) || widest <= 0) return 0;
+  const chrome = Math.max(0, node.width - content.clientWidth);
+  return Math.ceil(widest + chrome + padding);
 }
 
 function nextFrame(win) {
@@ -584,32 +665,38 @@ class CanvasAutoFitPlugin extends Plugin {
     const padding = this.settings.contentPadding;
     const maxWidth = Math.max(120, Number(this.settings.maxWidth) || DEFAULTS.maxWidth);
     const maxHeight = Math.max(200, Number(this.settings.maxHeight) || DEFAULTS.maxHeight);
-    const first = measureContent(node, padding, maxHeight);
-    if (!first) return null;
-    if (first.fits) return { width: node.width, height: node.height };
-    let width = node.width;
-    let height = first.height;
-    if (this.settings.widen) {
-      const win = node.nodeEl && node.nodeEl.ownerDocument && node.nodeEl.ownerDocument.defaultView;
-      for (let step = 0; step < 3 && width < maxWidth && height > width * 1.4; step++) {
-        width = Math.min(maxWidth, Math.round(width * 1.25) + 16);
-        try {
-          if (typeof node.resize === 'function') node.resize({ width: width, height: Math.max(height, node.height) });
-        } catch (e) {
-          break;
-        }
-        await nextFrame(win);
-        const again = measureContent(node, padding, maxHeight);
-        // Re-measuring may only ever reduce what we add, never stack it up.
-        if (!again) {
-          height = Math.max(node.height, height);
-          break;
-        }
-        height = Math.min(maxHeight, Math.max(node.height + again.overflow + padding, height));
-        if (again.overflow <= 2) break;
+    const win = node.nodeEl && node.nodeEl.ownerDocument && node.nodeEl.ownerDocument.defaultView;
+
+    // Width first: the narrowest width that shows the text on one line, capped.
+    const natural = this.settings.widen ? naturalWidthOf(node, padding) : 0;
+    const width = chooseWidth({ natural: natural, current: node.width, maxWidth: maxWidth });
+    if (width > node.width) {
+      try {
+        if (typeof node.resize === 'function') node.resize({ width: width, height: node.height });
+      } catch (e) {
+        /* leave the width alone and fit the height at the current width */
       }
+      await nextFrame(win);
     }
-    return { width: width, height: height };
+
+    // Then the height that shows the text at that width.
+    const measured = measureContent(node, padding, maxHeight);
+    if (!measured || measured.fits) return { width: width, height: node.height };
+    return { width: width, height: measured.height };
+  }
+
+  /** Re-read the canvas and pull apart anything Obsidian left overlapping. */
+  separateUntilClean(canvas) {
+    const gap = Number(this.settings.gap) || DEFAULTS.gap;
+    const groupPadding = Number(this.settings.groupPadding) || DEFAULTS.groupPadding;
+    for (let round = 0; round < 3; round++) {
+      const fresh = canvas.getData();
+      if (!fresh || !Array.isArray(fresh.nodes)) return;
+      if (findOverlaps(fresh, 1).length === 0) return;
+      const fix = separate(fresh, { gap: gap, groupPadding: groupPadding });
+      if (!fix.changed) return;
+      if (applyChanges(canvas, fix.changes) === 0) return;
+    }
   }
 
   async runPass(view) {
@@ -650,6 +737,7 @@ class CanvasAutoFitPlugin extends Plugin {
         recordFit(state, raw, box ? { width: box.width, height: box.height } : size);
       }
       if (applied > 0) {
+        this.separateUntilClean(canvas);
         if (typeof canvas.requestSave === 'function') canvas.requestSave();
         pushHistory(canvas);
       }
@@ -743,6 +831,9 @@ module.exports.__test = {
   resolveOverlaps: resolveOverlaps,
   growGroups: growGroups,
   isEligible: isEligible,
+  findOverlaps: findOverlaps,
+  chooseWidth: chooseWidth,
+  separate: separate,
   textSignature: textSignature,
   selectForMeasure: selectForMeasure,
   recordFit: recordFit,

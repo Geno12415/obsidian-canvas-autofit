@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.3
+
+- Width: a node now takes the narrowest width that shows its text on one line,
+  capped at the max width, and then the height for that width. Long paragraphs
+  get wider instead of taller; at the cap they wrap and grow in height.
+- Neighbours move aside sideways when a node widens, so rows stay rows.
+- No overlaps: after writing a fit the plugin re-reads the canvas, finds any
+  pair of boxes still intersecting (Obsidian can nudge positions), and pulls
+  them apart again, up to three rounds.
+
 ## 1.0.2
 
 - Fix: opening a canvas now fits it. The open pass ran once, 250 ms after the
