@@ -1,24 +1,42 @@
-# Obsidian Plugins (إضافات Obsidian) [مصدر: مشروع: 09-إضافات-Obsidian]
+# obsidian-canvas-autofit
 
-## Purpose
-تجميع وتطوير إضافات Obsidian العامة المفتوحة المصدر المعتمدة على JavaScript وTypeScript لتطوير واجهة القراءة والكانفاس والجداول [مصدر: مشروع: 09-إضافات-Obsidian، البنود ١-٤].
+إضافة Obsidian بتضبط أبعاد نودز النص في الكانفاس تلقائيًا: النود يظهر بالكامل، ارتفاع الصفوف يتساوى، والجروبات تتكبر — من غير ما تلمس النودز اللي ظبطتها بإيدك ولا الصور ولا الـPDF.
+
+- **الريبو:** `Geno12415/obsidian-canvas-autofit` (عام، JavaScript)
+- **آخر تحديث:** 25 ديسمبر 2026.
 
 ## Features
-- **reading-rail-sidebar-plus**: شريط تقدم القراءة في سايدبار Obsidian (فورك من reading-rail-sidebar) [مصدر: مشروع: 09-إضافات-Obsidian، بند ١].
-- **reading-rail-sidebar-obsidian**: نسخة معدلة v0.3.0 من بلوجن yunmin311 تحتفظ بحقوق المؤلف ونفس الـ plugin id للحفاظ على الإعدادات ومواضع القراءة في data.json [مصدر: مشروع: 09-إضافات-Obsidian، بند ٢].
-- **obsidian-canvas-autofit**: تكبير نود النص في الكانفاس لتظهر بالكامل، وتساوى ارتفاع الصفوف تلقائياً، وتكبير الجروبات دون التعديل على النودز اليدوية أو الصور أو الـ PDF [مصدر: مشروع: 09-إضافات-Obsidian، بند ٣].
-- **obsidian-rtl**: تحديد اتجاه الجداول تلقائياً حسب اللغة (عربي -> RTL وإعادة محاذاة الأعمدة والخلايا لليمين، إنجليزي -> LTR) في Reading view وLive Preview على الديسكتوب والموبايل [مصدر: مشروع: 09-إضافات-Obsidian، بند ٤].
+
+- تكبير نود النص لحد ما النص يبان كامل.
+- تساوي ارتفاع الصفوف في الكانفاس.
+- تكبير الجروبات.
+- استثناء النودز اليدوية والصور والـPDF من أي تعديل. (المصدر: مشروع 09-إضافات-Obsidian، بند ٣)
 
 ## Setup
-- **reading-rail-sidebar-plus**: نسخ الملفات `main.js`, `manifest.json`, `styles.css`, `locales.js`, `i18n.js` إلى المسار `.obsidian/plugins/reading-rail-sidebar-plus/` [مصدر: مشروع: 09-إضافات-Obsidian، بند ١].
-- **باقي الإضافات**: UNKNOWN [مصدر: غير مذكورة تفاصيل التركيب في مشروع: 09-إضافات-Obsidian].
+
+**UNKNOWN** — خطوات التركيب مش موثقة. المسار المتوقع `.obsidian/plugins/obsidian-canvas-autofit/`، لكنه استنتاج من عُرف Obsidian مش من مستند.
 
 ## Usage
-- انظر `ARCHITECTURE.md` للتعرف على المكونات وتدفق البيانات [مصدر: ربط مع هيكل المجلدات القياسي].
-- خطوات التشغيل التفصيلية الخاصة بكل إضافة: UNKNOWN [مصدر: مشروع: 09-إضافات-Obsidian].
+
+**UNKNOWN** — طريقة التشغيل والأوامر مش موثقة.
 
 ## Project structure
-- `reading-rail-sidebar-plus`: `Geno12415/reading-rail-sidebar-plus` (عام، JavaScript) [مصدر: مشروع: 09-إضافات-Obsidian، بند ١].
-- `reading-rail-sidebar-obsidian`: `Geno12415/reading-rail-sidebar-obsidian` (عام، JavaScript) [مصدر: مشروع: 09-إضافات-Obsidian، بند ٢].
-- `obsidian-canvas-autofit`: `Geno12415/obsidian-canvas-autofit` (عام، JavaScript) [مصدر: مشروع: 09-إضافات-Obsidian، بند ٣].
-- `obsidian-rtl`: `Geno12415/obsidian-rtl` (عام، TypeScript) [مصدر: مشروع: 09-إضافات-Obsidian، بند ٤].
+
+```
+obsidian-canvas-autofit/
+├── main.js
+├── manifest.json
+└── styles.css (UNKNOWN إن كان موجود)
+```
+
+## UNKNOWN
+
+- أوامر التشغيل والـbuild.
+- هل فيه إعدادات في واجهة الإضافة ولا لأ.
+
+## قواعد مشتركة بين إضافات Obsidian الأربعة
+
+1. **التوزيع:** كل إضافة بتتوزع بملفاتها الجاهزة (main.js / manifest.json / styles.css) — مفيش متجر هنا، والريبو هو المصدر.
+2. **BRAT:** أداة معروفة في مجتمع Obsidian بتثبّت إضافة من ريبو GitHub مباشرة وتحدّثها منه. (معلومة عامة عن Obsidian، مش من مصادر المشروع — لو استخدمناها تتوثق هنا بتاريخها.)
+3. **الـplugin id:** أي فورك بيحل محل نسخة مثبتة يحافظ على نفس الـid، وإلا إعدادات المستخدم (`data.json`) بتتصفّر.
+4. **التوثيق:** كل ريبو مستقل وبياخد نسخته من الملفات دي؛ والمكرر جوه الريبو الواحد ممنوع. (إجابات الجرلنج، 26 ديسمبر)
