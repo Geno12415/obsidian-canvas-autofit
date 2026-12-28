@@ -1106,7 +1106,7 @@ class CanvasAutoFitPlugin extends Plugin {
   }
 
   canvasView() {
-    const leaf = this.app.workspace.activeLeaf || (this.app.workspace.getMostRecentLeaf && this.app.workspace.getMostRecentLeaf());
+    const leaf = this.app.workspace.getMostRecentLeaf && this.app.workspace.getMostRecentLeaf();
     const active = leaf && leaf.view;
     if (active && active.getViewType && active.getViewType() === 'canvas' && active.canvas) return active;
     const views = this.app.workspace.getLeavesOfType('canvas').map((l) => l.view).filter((v) => v && v.canvas);
