@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.18
+
+- New command "Pause or resume auto-fit": run it once to stop all automatic
+  resizing, run it again to turn it back on (it fits the open canvas right away).
+  It flips the same switch as the setting, so the choice survives a restart. Can
+  be pinned to the mobile toolbar.
+
 ## 1.0.17
 
 - Much faster: measurements are remembered between passes, so editing one node

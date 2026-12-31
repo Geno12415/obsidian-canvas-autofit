@@ -1136,6 +1136,25 @@ class CanvasAutoFitPlugin extends obsidian.Plugin {
       },
     });
 
+    // One command to pause and resume: same as the "Auto-fit canvas nodes" switch in settings,
+    // so the choice is remembered after a restart.
+    this.addCommand({
+      id: 'toggle-auto-fit',
+      name: 'Pause or resume auto-fit',
+      icon: 'scaling',
+      callback: async () => {
+        this.settings.enabled = !this.settings.enabled;
+        await this.saveData(this.settings);
+        new Notice(this.settings.enabled
+          ? 'Canvas Auto-Fit resumed: canvases are fitted again.'
+          : 'Canvas Auto-Fit paused: nothing is resized until you run this command again.');
+        if (this.settings.enabled) {
+          const view = this.canvasView();
+          if (view && this.core) this.core.fitNow(view);
+        }
+      },
+    });
+
     this.addCommand({
       id: 'undo-last',
       name: 'Undo last auto-fit on this canvas',
