@@ -13,7 +13,7 @@
 'use strict';
 
 const obsidian = require('obsidian');
-const { Plugin, PluginSettingTab, Setting, Notice, Modal, MarkdownRenderer, Component, Platform } = obsidian;
+const { PluginSettingTab, Setting, Notice, Modal, MarkdownRenderer, Component, Platform } = obsidian;
 const apiVersion = obsidian.apiVersion || 'unknown';
 
 // The app version, not the API version: this is the build he is actually running.
@@ -29,11 +29,6 @@ async function appVersionOf(app) {
     }
   } catch (e) { /* keep looking */ }
   try { if (app && app.manifest && app.manifest.version) return String(app.manifest.version); } catch (e) { /* keep looking */ }
-  try {
-    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-    const m = /Obsidian\/([\d.]+)/.exec(ua);
-    if (m) return m[1];
-  } catch (e) { /* keep looking */ }
   return 'unknown';
 }
 
@@ -49,7 +44,8 @@ const DEFAULTS = {
   tol: 4,
 };
 const CFG = { maxWidth: 640, maxHeight: 4000, pad: 8, gap: 24, groupPad: 24, header: 40, tol: 4 };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms) => new Promise((r) => window.setTimeout(r, ms));
+const waitFrame = () => new Promise((r) => window.requestAnimationFrame(() => r()));
 const isNoteNode = (n) => n.type === 'text' || (n.type === 'file' && /\.md$/i.test(n.file || ''));
 
 // Obsidian centres a canvas text node's content between two spacers: each one is
@@ -58,6 +54,32 @@ const isNoteNode = (n) => n.type === 'text' || (n.type === 'file' && /\.md$/i.te
 const centringSpace = (height, max) => 2 * Math.min(Math.max(0.1 * height - 3, 0), max);
 
 // ---------- 1. MEASURE: from the markdown and a width, never from the live node ----------
+// Content that keeps changing size after the first render (loads, renders async).
+const SLOW_CONTENT = 'img, iframe, video, .internal-embed, .math, mjx-container, [class*="block-language-"], .dataview, .callout';
+
+// Measurements are kept across passes: the same markdown at the same width, height and
+// direction always measures the same, so an edit only re-measures the node that changed.
+// Cleared when the theme or CSS changes. Bounded so a huge canvas cannot grow it forever.
+const MEASURE_CACHE_MAX = 2000;
+function hashText(text) {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  return text.length + ':' + h;
+}
+function cacheGet(env, key) {
+  const cache = env.measureCache;
+  if (!cache || !cache.has(key)) return undefined;
+  const v = cache.get(key);
+  cache.delete(key); cache.set(key, v); // most recently used last
+  return v;
+}
+function cachePut(env, key, value) {
+  if (!env.measureCache) env.measureCache = new Map();
+  const cache = env.measureCache;
+  cache.set(key, value);
+  while (cache.size > MEASURE_CACHE_MAX) cache.delete(cache.keys().next().value);
+}
+
 // Mirrors a canvas text node's DOM so theme CSS applies. Verify these classes on desktop dev tools.
 const SHELL = ['canvas-node', 'canvas-node-container', 'canvas-node-content markdown-embed',
   'markdown-embed-content', 'markdown-preview-view markdown-rendered',
@@ -71,20 +93,19 @@ async function measure(env, view, markdown, sourcePath, width, opts) {
   if (!text.trim()) return { height: 0, overflowX: 0, empty: true, contentHeight: 0 };
   let outer = null, leaf = null;
   for (const cls of SHELL) {
-
     const el = doc.createElement('div');
-    el.className = cls;
-    for (const [k, v] of [['height', 'auto'], ['min-height', '0'], ['max-height', 'none'],
-      ['overflow', 'visible'], ['contain', 'none'], ['transform', 'none']]) el.style.setProperty(k, v, 'important');
-    if (leaf) { el.style.setProperty('position', 'static', 'important'); el.style.setProperty('display', 'flow-root'); leaf.appendChild(el); }
-    else outer = el;
+    el.className = cls + ' caf-measure-layer';
+    if (leaf) { el.classList.add('caf-measure-inner'); leaf.appendChild(el); }
+    else { el.classList.add('caf-measure-outer'); outer = el; }
     leaf = el;
   }
-  outer.style.cssText += ';position:absolute;left:-100000px;top:0;visibility:hidden;width:' + width + 'px';
   // Obsidian centres a canvas text node's content between two spacers whose height
   // is min(10% of the node's height - 3px, 16px); they are sized from this variable,
   // so the shell has to carry it or it measures the text block alone.
-  if (o.currentHeight) outer.style.setProperty('--canvas-node-height', o.currentHeight + 'px');
+  const props = { width: width + 'px' };
+  if (o.currentHeight) props['--canvas-node-height'] = o.currentHeight + 'px';
+  if (typeof outer.setCssProps === 'function') outer.setCssProps(props);
+  else for (const k of Object.keys(props)) outer.style.setProperty(k, props[k]);
   // the real node renders with the note's own text direction; without it, Arabic
   // breaks lines differently and the measurement is of a different paragraph
   leaf.setAttribute('dir', o.dir || 'auto');
@@ -94,17 +115,23 @@ async function measure(env, view, markdown, sourcePath, width, opts) {
   try {
     await env.MarkdownRenderer.render(env.app, markdown, leaf, sourcePath, component);
     if (doc.fonts) await doc.fonts.ready;
-    // wait for images, embeds and post processors: two equal reads, 3 s at most
     const sizer = leaf.querySelector('.markdown-preview-sizer') || leaf;
     const contentNow = () => Math.max(sizer.scrollHeight || 0, sizer.offsetHeight || 0);
 
-    let last = -1, same = 0;
-    for (let i = 0; i < 30 && same < 2; i++) {
-      await sleep(100);
-      const h = contentNow();
-      const loading = Array.from(leaf.querySelectorAll('img')).some((img) => !img.complete);
-      same = h === last && !loading ? same + 1 : 0;
-      last = h;
+    if (leaf.querySelector(SLOW_CONTENT)) {
+      // images, embeds, math or code-block plugins settle late: two equal reads, 3 s at most
+      let last = -1, same = 0;
+      for (let i = 0; i < 30 && same < 2; i++) {
+        await wait(100);
+        const h = contentNow();
+        const loading = Array.from(leaf.querySelectorAll('img')).some((img) => !img.complete);
+        same = h === last && !loading ? same + 1 : 0;
+        last = h;
+      }
+    } else {
+      // plain text is laid out by the next frame; two frames to be safe (~30 ms, not 300+)
+      await waitFrame();
+      await waitFrame();
     }
     let overflowX = 0;
     for (const el of leaf.querySelectorAll('table, pre, mjx-container, img')) {
@@ -485,9 +512,15 @@ async function runPass(env, view, cfg, why) {
   const needAt = async (n, width) => {
     const src = await sourceOf(env, n);
     if (!src) return false; // not a note: ignore
-    const key = n.id + ':' + width + ':' + n.height;
+    const dir = dirOf(n.id);
+    const key = hashText(src.markdown) + '|' + src.path + '|' + width + '|' + n.height + '|' + dir;
     if (!memo.has(key)) {
-      memo.set(key, await measure(env, view, src.markdown, src.path, width, { currentHeight: n.height, dir: dirOf(n.id) }));
+      let m = cacheGet(env, key);
+      if (m === undefined) {
+        m = await measure(env, view, src.markdown, src.path, width, { currentHeight: n.height, dir: dir });
+        if (m) cachePut(env, key, m); // a failed measurement is retried next pass
+      }
+      memo.set(key, m);
     }
     return memo.get(key);
   };
@@ -509,6 +542,8 @@ async function runPass(env, view, cfg, why) {
 
   // Write only the nodes that are still exactly as they were when we planned them,
   // so a node the user moved or resized in the meantime keeps their change.
+  // the plugin may have been disabled while this pass was measuring: write nothing then
+  if (env.unloaded) return null;
   const safe = stillAsPlanned(result.changes, base, canvas.getData().nodes);
   write(canvas, safe);
 
@@ -576,13 +611,13 @@ function install(plugin, env, cfg) {
     } finally { busy.delete(view); }
   };
   const later = (view) => {
-    clearTimeout(timers.get(view));
-    if (view.containerEl.isConnected) timers.set(view, setTimeout(() => run(view), 700));
+    window.clearTimeout(timers.get(view));
+    if (view.containerEl.isConnected) timers.set(view, window.setTimeout(() => run(view), 700));
   };
   // cheap loop: only reads the edit state, never measures, until the edit ends
   const pollWhenIdle = (view) => {
-    clearTimeout(timers.get(view));
-    timers.set(view, setTimeout(() => {
+    window.clearTimeout(timers.get(view));
+    timers.set(view, window.setTimeout(() => {
       try {
         if (!view.containerEl.isConnected) return;
         if (editingIds(view.canvas).length) return pollWhenIdle(view);
@@ -604,7 +639,7 @@ function install(plugin, env, cfg) {
       catch (e) { return false; }
     };
     try {
-      for (let i = 0; i < 100 && !ready(); i++) await sleep(100);
+      for (let i = 0; i < 100 && !ready(); i++) await wait(100);
     } finally { waiting.delete(view); }
     if (!ready()) {
       record(view, 'skipped', 'the canvas was not ready yet (no nodes or no width after 10 s)');
@@ -625,7 +660,7 @@ function install(plugin, env, cfg) {
         };
         plugin.register(() => {
           try { canvas.requestSave = original; } catch (e) { /* nothing to restore */ }
-          clearTimeout(timers.get(view));
+          window.clearTimeout(timers.get(view));
           delete view.__cafWrapped;
         });
       } catch (e) {
@@ -742,12 +777,12 @@ function repairOverlaps(nodes, cfg) {
   const order = nodes.filter((n) => n.type !== 'group').slice()
     .sort((a, b) => a.y - b.y || a.x - b.x || (a.id < b.id ? -1 : 1));
   let moved = 0;
-  for (let iter = 0; iter < Math.max(60, order.length * order.length * 2); iter++) {
+  for (let iter = 0; iter < Math.min(500, Math.max(60, order.length * 4)); iter++) {
     let any = false;
     for (let i = 0; i < order.length; i++) {
       for (let j = i + 1; j < order.length; j++) {
         const a = order[i], b = order[j];
-        if (!rectsOverlap(a, b, c.gap)) continue;
+        if (!rectsOverlap(a, b, 0)) continue; // any real overlap, however small
         const dx = Math.abs(a.x + a.width / 2 - (b.x + b.width / 2));
         const dy = Math.abs(a.y + a.height / 2 - (b.y + b.height / 2));
         if (dx >= dy) {
@@ -1009,12 +1044,10 @@ class ReportModal extends Modal {
   onOpen() {
     const { contentEl } = this;
     contentEl.empty();
-    contentEl.createEl('h3', { text: 'Canvas Auto-Fit report' });
+    this.setTitle ? this.setTitle('Canvas Auto-Fit report') : contentEl.createEl('h3', { text: 'Canvas Auto-Fit report' });
     const pre = contentEl.createEl('pre');
     pre.setText(this.text);
-    pre.style.whiteSpace = 'pre-wrap';
-    pre.style.fontSize = '11px';
-    pre.style.userSelect = 'text';
+    pre.addClass('caf-report-text');
   }
 
   onClose() {
@@ -1024,13 +1057,37 @@ class ReportModal extends Modal {
 
 // ---------- 6. THE PLUGIN ----------
 
-class CanvasAutoFitPlugin extends Plugin {
+// A number setting, where 0 is a real value (no gap, no margin): only a missing or
+// non-numeric value falls back to the default.
+function numberSetting(value, fallback, min) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= (min || 0) ? n : fallback;
+}
+
+function coreConfigOf(settings) {
+  const s = settings || {};
+  return {
+    enabled: !!s.enabled,
+    maxWidth: numberSetting(s.maxWidth, DEFAULTS.maxWidth, 120),
+    maxHeight: numberSetting(s.maxHeight, DEFAULTS.maxHeight, 200),
+    gap: numberSetting(s.gap, DEFAULTS.gap, 0),
+    groupPad: numberSetting(s.groupPad, DEFAULTS.groupPad, 0),
+    pad: numberSetting(s.pad, DEFAULTS.pad, 0),
+    header: numberSetting(s.header, DEFAULTS.header, 0),
+    symmetry: !!s.symmetry,
+  };
+}
+
+class CanvasAutoFitPlugin extends obsidian.Plugin {
   async onload() {
     await this.loadSettings();
     this.addSettingTab(new CanvasAutoFitSettingTab(this.app, this));
     this.reports = new WeakMap();
     this.status = { loadedAt: Date.now(), attempts: 0, last: null, hookError: null, errors: [] };
-    this.env = { app: this.app, MarkdownRenderer: MarkdownRenderer, Component: Component };
+    this.env = { app: this.app, MarkdownRenderer: MarkdownRenderer, Component: Component, measureCache: new Map(), unloaded: false };
+    // a theme, font or snippet change changes every measurement
+    this.registerEvent(this.app.workspace.on('css-change', () => this.env.measureCache.clear()));
+    this.register(() => { this.env.unloaded = true; this.env.measureCache.clear(); window.clearTimeout(this.settingsTimer); });
     this.core = install(this, this.env, () => this.coreConfig());
 
     this.addCommand({
@@ -1093,16 +1150,7 @@ class CanvasAutoFitPlugin extends Plugin {
   }
 
   coreConfig() {
-    return {
-      enabled: !!this.settings.enabled,
-      maxWidth: Number(this.settings.maxWidth) || DEFAULTS.maxWidth,
-      maxHeight: Number(this.settings.maxHeight) || DEFAULTS.maxHeight,
-      gap: Number(this.settings.gap) || DEFAULTS.gap,
-      groupPad: Number(this.settings.groupPad) || DEFAULTS.groupPad,
-      pad: Number(this.settings.pad) || DEFAULTS.pad,
-      header: Number(this.settings.header) || DEFAULTS.header,
-      symmetry: !!this.settings.symmetry,
-    };
+    return coreConfigOf(this.settings);
   }
 
   canvasView() {
@@ -1156,8 +1204,12 @@ class CanvasAutoFitPlugin extends Plugin {
 
   async saveSettings() {
     await this.saveData(this.settings);
-    const view = this.canvasView();
-    if (view && this.core && this.settings.enabled) this.core.fitNow(view);
+    // typing "640" in a number field saves three times: fit once, after the typing stops
+    window.clearTimeout(this.settingsTimer);
+    this.settingsTimer = window.setTimeout(() => {
+      const view = this.canvasView();
+      if (view && this.core && this.settings.enabled && !this.env.unloaded) this.core.fitNow(view);
+    }, 800);
   }
 }
 
@@ -1224,6 +1276,12 @@ module.exports.__test = {
   centringSpace: centringSpace,
   stillAsPlanned: stillAsPlanned,
   fitGroups: fitGroups,
+  coreConfigOf: coreConfigOf,
+  hashText: hashText,
+  cacheGet: cacheGet,
+  cachePut: cachePut,
+  MEASURE_CACHE_MAX: MEASURE_CACHE_MAX,
+  runPass: runPass,
   CFG: CFG,
   PluginClass: CanvasAutoFitPlugin,
 };

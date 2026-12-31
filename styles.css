@@ -11,3 +11,32 @@
   overflow-wrap: break-word;
   word-break: normal;
 }
+
+/* Off-screen copy of a canvas node, used only to measure how tall its text is. */
+.caf-measure-layer {
+  height: auto !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  overflow: visible !important;
+  contain: none !important;
+  transform: none !important;
+}
+
+.caf-measure-outer {
+  position: absolute !important;
+  left: -100000px;
+  top: 0;
+  visibility: hidden;
+}
+
+.caf-measure-inner {
+  position: static !important;
+  display: flow-root;
+}
+
+/* "Show last auto-fit report" */
+.caf-report-text {
+  white-space: pre-wrap;
+  font-size: 11px;
+  user-select: text;
+}

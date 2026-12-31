@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.17
+
+- Much faster: measurements are remembered between passes, so editing one node
+  re-measures only that node instead of the whole canvas. Plain-text nodes are
+  measured in about two frames instead of at least 300 ms; nodes with images,
+  embeds, math or code blocks still wait until they settle. The memory is cleared
+  when the theme or CSS changes.
+- Typing in a number setting fits the canvas once, after you stop typing, not on
+  every key.
+- A gap or group margin of 0 is now respected (it used to fall back to 24).
+- "Repair overlapping nodes" now also fixes small overlaps (less than the gap), and
+  is bounded on very large canvases.
+- Disabling the plugin while a pass is running no longer lets that pass resize nodes.
+- Timers work in popout windows; measuring styles moved to styles.css; the
+  version check no longer reads the browser's user agent.
+- Tests rewritten for the current core (16 tests, `npm test`), and releases are now
+  made by GitHub Actions after the tests pass.
+
 ## 1.0.15
 
 - A node can no longer grow past its group. Its width stops at the group's inner
