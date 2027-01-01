@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.21
+
+- New commands: "Fit selected nodes" and "Shrink selected nodes to fit their text"
+  (makes stretched nodes only as tall as their text; nothing else moves). Both
+  work while auto-fit is paused, and so does "Fit the whole canvas now" (renamed
+  from "Run auto-fit on the active canvas now").
+- Removed "Undo last auto-fit": the canvas's own Undo takes a fit back.
+- Canvas commands show only while a canvas is open.
+
 ## 1.0.20
 
 - Growth follows the canvas's own design instead of only getting taller: a node

@@ -237,3 +237,24 @@ test('a tall narrow note keeps its tall proportions', async () => {
   const a = byId(r.nodes).get('a');
   assert.ok(a.height >= a.width, 'still taller than wide: ' + a.width + 'x' + a.height);
 });
+
+test('shrink: a selected note gets only as tall as its text, nothing else moves', async () => {
+  const nodes = [
+    { id: 'a', type: 'text', text: 'short', x: 0, y: 0, width: 240, height: 500 },
+    { id: 'b', type: 'text', text: 'short', x: 300, y: 0, width: 240, height: 500 },
+  ];
+  const r = await G.shrinkPlan(nodes, fakeNeed, Object.assign({}, CFG, { only: new Set(['a']) }));
+  const m = byId(r.nodes);
+  assert.ok(m.get('a').height < 100, 'a shrank to ' + m.get('a').height);
+  assert.strictEqual(m.get('b').height, 500);
+  assert.strictEqual(r.changes.length, 1);
+});
+
+test('fit selection: notes outside the selection keep their size', async () => {
+  const nodes = [
+    { id: 'a', type: 'text', text: long, x: 0, y: 0, width: 240, height: 80 },
+    { id: 'b', type: 'text', text: long, x: 0, y: 600, width: 240, height: 80 },
+  ];
+  const r = await G.plan(nodes, fakeNeed, Object.assign({}, CFG, { skip: new Set(['b']) }));
+  assert.strictEqual(byId(r.nodes).get('b').height, 80);
+});

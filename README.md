@@ -38,15 +38,14 @@ already fitted changes nothing and adds nothing to the undo history.
 | Command | What it does |
 | --- | --- |
 | Show last auto-fit report | One line per node: the size it needs, the size it had, the size it got, and which step did it. Also lists nodes it could not measure and nodes still too narrow. |
-| Run auto-fit on the active canvas now | Fits the canvas you are looking at, without waiting for a reopen. |
-| Undo last auto-fit on this canvas | Puts back the sizes and positions from before the last fit. |
+| Fit the whole canvas now | Fits the canvas you are looking at, even while auto-fit is paused. |
+| Fit selected nodes | Fits only the selected nodes (others are moved only if they would be covered). Works while paused. |
+| Shrink selected nodes to fit their text | Makes the selected nodes only as tall as their text needs, at their current width. Nothing else moves. |
+| Pause or resume auto-fit | Stops all automatic resizing; run it again to turn it back on. Same as the setting, so it survives a restart. |
 | Repair overlapping nodes on this canvas | One-shot fix for boxes that were already overlapping before the plugin ran. The automatic fit never moves nodes to fix old overlaps; this does, when you ask. |
 
-Obsidian's own undo puts a whole fit back: a fit writes once, saves once, and
-forces Obsidian's debounced history push to land immediately, so the pass is a
-single history entry. If that ever fails on a device, the **Undo last auto-fit
-on this canvas** command restores the sizes and positions from before the last
-fit regardless.
+Every canvas command shows only while a canvas is open. To take a fit back, use
+the canvas's own Undo: a fit writes once, so it is a single history entry.
 
 ## Install with BRAT
 

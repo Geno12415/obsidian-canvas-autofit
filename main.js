@@ -47,6 +47,7 @@ const DEFAULTS = {
 const CFG = { maxWidth: 640, maxHeight: 4000, pad: 8, gap: 24, groupPad: 24, header: 40, tol: 4 };
 const wait = (ms) => new Promise((r) => window.setTimeout(r, ms));
 const waitFrame = () => new Promise((r) => window.requestAnimationFrame(() => r()));
+const MIN_HEIGHT = 60;
 const isNoteNode = (n) => n.type === 'text' || (n.type === 'file' && /\.md$/i.test(n.file || ''));
 
 // Obsidian centres a canvas text node's content between two spacers: each one is
@@ -403,6 +404,35 @@ async function plan(original, needAt, cfg) {
   return { changes: changes, nodes: nodes, report: report };
 }
 
+// Shrink the chosen notes to the height their text needs at their current width.
+// Only those notes change: nothing else moves, so the layout stays as drawn.
+async function shrinkPlan(original, needAt, cfg) {
+  const c = Object.assign({}, CFG, cfg);
+  const nodes = original.map((n) => Object.assign({}, n));
+  const only = c.only instanceof Set ? c.only : new Set(c.only || []);
+  const skip = c.skip instanceof Set ? c.skip : new Set(c.skip || []);
+  const report = { capped: [], unmeasured: [], wide: [], groupHeld: [], rows: [], passes: 1, mode: 'shrink' };
+  for (const n of nodes) {
+    if (!isNoteNode(n) || !only.has(n.id)) continue;
+    const row = { id: n.id, type: n.type, from: { width: n.width, height: n.height }, required: null, wrote: false, step: '' };
+    report.rows.push(row);
+    if (skip.has(n.id)) { row.step = 'being edited, left alone'; continue; }
+    const m = await needAt(n, n.width);
+    if (!m) { if (m === null) report.unmeasured.push(n.id); row.step = 'not measured'; continue; }
+    const need = m.empty ? MIN_HEIGHT : Math.max(MIN_HEIGHT, Math.ceil(m.height + c.pad));
+    row.required = { width: n.width, height: need };
+    if (n.height > need + c.tol) { n.height = need; row.step = 'shrunk to its text'; } else row.step = 'already snug';
+  }
+  const changes = nodes.filter((n, i) => n.height !== original[i].height);
+  const wrote = new Set(changes.map((n) => n.id));
+  for (const row of report.rows) {
+    row.wrote = wrote.has(row.id);
+    const after = nodes.find((n) => n.id === row.id);
+    if (after) row.to = { width: after.width, height: after.height, x: after.x, y: after.y };
+  }
+  return { changes: changes, nodes: nodes, report: report };
+}
+
 // Every group ends up containing the notes that belong to it, plus the margin.
 // Grow only: a group the user sized by hand never shrinks. Innermost first, so a
 // nested group is already the right size when its parent is measured.
@@ -546,20 +576,27 @@ async function runPass(env, view, cfg, why) {
     }
     return memo.get(key);
   };
-  const planCfg = Object.assign({}, cfg, { skip: editing });
+  // "only": fit just these notes (the selection); every other note is left as it is
+  let skipIds = editing;
+  if (cfg.only && cfg.mode !== 'shrink') {
+    const only = cfg.only instanceof Set ? cfg.only : new Set(cfg.only);
+    skipIds = editing.concat(before.filter((n) => isNoteNode(n) && !only.has(n.id)).map((n) => n.id));
+  }
+  const planCfg = Object.assign({}, cfg, { skip: skipIds });
+  const planner = cfg.mode === 'shrink' ? shrinkPlan : plan;
 
   // A canvas that moves while it is being measured is normal on a phone (panning,
   // zooming, a node settling). It is never a reason to throw the pass away: plan
   // again on the new state a couple of times, then write what we have.
   let base = before;
-  let result = await plan(base, needAt, planCfg);
+  let result = await planner(base, needAt, planCfg);
   let replans = 0;
   while (replans < 2) {
     const now = canvas.getData().nodes;
     if (JSON.stringify(now) === JSON.stringify(base)) break;
     replans += 1;
     base = now;
-    result = await plan(base, needAt, planCfg);
+    result = await planner(base, needAt, planCfg);
   }
 
   // Write only the nodes that are still exactly as they were when we planned them,
@@ -600,10 +637,13 @@ function install(plugin, env, cfg) {
     if (outcome !== 'skipped') st.attempts = (st.attempts || 0) + 1;
   };
 
-  const run = async (view) => {
-    const cfgNow = getCfg();
-    if (!cfgNow.enabled) { record(view, 'skipped', 'the plugin is switched off in settings'); return null; }
-    if (busy.has(view)) return later(view);
+  // opts.force: run even while paused (a command the user ran by hand);
+  // opts.only / opts.mode: fit or shrink just the selected notes
+  const run = async (view, opts) => {
+    const o = opts || {};
+    const cfgNow = Object.assign({}, getCfg(), o.only ? { only: o.only } : {}, o.mode ? { mode: o.mode } : {});
+    if (!cfgNow.enabled && !o.force) { record(view, 'skipped', 'the plugin is switched off in settings'); return null; }
+    if (busy.has(view)) { if (o.force) return null; return later(view); }
     busy.add(view);
     const started = Date.now();
     let reason = '';
@@ -1138,24 +1178,61 @@ class CanvasAutoFitPlugin extends obsidian.Plugin {
       },
     });
 
+    // Every command below needs an open canvas, so it only shows in the command
+    // palette (and the mobile toolbar) while one is open.
+    const onCanvas = (fn) => (checking) => {
+      const view = this.canvasView();
+      if (!view) return false;
+      if (!checking) fn(view);
+      return true;
+    };
+    const selectedNotes = (view) => {
+      const sel = view.canvas && view.canvas.selection;
+      const ids = new Set();
+      if (sel) for (const node of sel) if (node && node.id) ids.add(node.id);
+      return ids;
+    };
+    const afterFit = (view, report, verb) => {
+      if (!report) {
+        const last = this.status.last;
+        new Notice('Canvas Auto-Fit: nothing ran' + (last && last.reason ? ' (' + last.reason + ')' : '') + '.');
+        return;
+      }
+      this.reports.set(view, report);
+      this.lastReport = report;
+      const n = report.undo ? report.undo.nodes.length : 0;
+      new Notice('Canvas Auto-Fit: ' + (n ? n + ' node(s) ' + verb + '.' : 'nothing needed changing.'));
+    };
+
     this.addCommand({
       id: 'run-now',
-      name: 'Run auto-fit on the active canvas now',
-      callback: async () => {
-        const view = this.canvasView();
-        if (!view) { new Notice('Canvas Auto-Fit: no canvas is open.'); return; }
+      name: 'Fit the whole canvas now',
+      checkCallback: onCanvas(async (view) => {
         if (!this.core) { new Notice('Canvas Auto-Fit: the fitter did not load; check the console.'); return; }
-        const report = await this.core.fitNow(view);
-        if (report) {
-          this.reports.set(view, report);
-          this.lastReport = report;
-          const wrote = report.undo ? report.undo.nodes.length : 0;
-          new Notice('Canvas Auto-Fit: ' + (wrote ? wrote + ' node(s) resized.' : 'every node already fits.'));
-          return;
-        }
-        const last = this.status.last;
-        new Notice('Canvas Auto-Fit: the fit did not run' + (last && last.reason ? ' (' + last.reason + ')' : '') + '. Run "Show last auto-fit report" for the details.');
-      },
+        afterFit(view, await this.core.fitNow(view, { force: true }), 'resized');
+      }),
+    });
+
+    this.addCommand({
+      id: 'fit-selection',
+      name: 'Fit selected nodes',
+      checkCallback: onCanvas(async (view) => {
+        const ids = selectedNotes(view);
+        if (!ids.size) { new Notice('Canvas Auto-Fit: select one or more nodes first.'); return; }
+        if (!this.core) return;
+        afterFit(view, await this.core.fitNow(view, { force: true, only: ids }), 'resized');
+      }),
+    });
+
+    this.addCommand({
+      id: 'shrink-selection',
+      name: 'Shrink selected nodes to fit their text',
+      checkCallback: onCanvas(async (view) => {
+        const ids = selectedNotes(view);
+        if (!ids.size) { new Notice('Canvas Auto-Fit: select one or more nodes first.'); return; }
+        if (!this.core) return;
+        afterFit(view, await this.core.fitNow(view, { force: true, only: ids, mode: 'shrink' }), 'shrunk');
+      }),
     });
 
     // One command to pause and resume: same as the "Auto-fit canvas nodes" switch in settings,
@@ -1178,15 +1255,9 @@ class CanvasAutoFitPlugin extends obsidian.Plugin {
     });
 
     this.addCommand({
-      id: 'undo-last',
-      name: 'Undo last auto-fit on this canvas',
-      callback: () => this.undoNow(),
-    });
-
-    this.addCommand({
       id: 'repair-overlaps',
       name: 'Repair overlapping nodes on this canvas',
-      callback: () => this.repairNow(),
+      checkCallback: onCanvas(() => this.repairNow()),
     });
   }
 
@@ -1200,23 +1271,6 @@ class CanvasAutoFitPlugin extends obsidian.Plugin {
     if (active && active.getViewType && active.getViewType() === 'canvas' && active.canvas) return active;
     const views = this.app.workspace.getLeavesOfType('canvas').map((l) => l.view).filter((v) => v && v.canvas);
     return views.length ? views[0] : null;
-  }
-
-  undoNow() {
-    const view = this.canvasView();
-    const canvas = view && view.canvas;
-    const report = view ? this.reports.get(view) : null;
-    if (!canvas || !report || !report.undo || !report.undo.nodes.length) {
-      new Notice('Canvas Auto-Fit: nothing to undo on this canvas.');
-      return;
-    }
-    for (const b of report.undo.nodes) {
-      const node = canvas.nodes.get(b.id);
-      if (node) node.moveAndResize({ x: b.x, y: b.y, width: b.width, height: b.height });
-    }
-    canvas.requestSave();
-    this.reports.delete(view);
-    new Notice('Canvas Auto-Fit: restored ' + report.undo.nodes.length + ' node(s).');
   }
 
   repairNow() {
@@ -1312,6 +1366,7 @@ class CanvasAutoFitSettingTab extends PluginSettingTab {
 module.exports = CanvasAutoFitPlugin;
 module.exports.__test = {
   plan: plan,
+  shrinkPlan: shrinkPlan,
   editingIds: editingIds,
   editableNode: editableNode,
   write: write,
