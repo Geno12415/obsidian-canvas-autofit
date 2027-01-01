@@ -225,6 +225,20 @@ function columnMates(nodes, n, c) {
     (o.y >= n.y + n.height || o.y + o.height <= n.y));
 }
 
+// Widen one node. If the free space on its right is not enough, insert a vertical
+// strip at its right edge: everything to the right moves over, every group
+// crossing the line widens.
+function growWidth(nodes, n, width, c) {
+  const line = n.x + n.width;
+  const shift = Math.max(0, width - n.width - roomRight(nodes, n, c));
+  if (shift > 0) {
+    const stretch = nodes.filter((o) => o.type === 'group' && o.x < line && (contains(o, n) || o.x + o.width > line));
+    for (const o of nodes) if (o !== n && o.x >= line) o.x += shift;
+    for (const g of stretch) g.width += shift;
+  }
+  n.width = width;
+}
+
 // Grow one node. If the free space is not enough, insert a horizontal strip at its
 // bottom edge: everything below moves down, every group crossing the line stretches.
 function growHeight(nodes, n, height, c) {
@@ -315,28 +329,25 @@ async function plan(original, needAt, cfg) {
         if (row) row.step = 'already fits';
         continue;
       }
-      const free = roomRight(nodes, n, c);
-      let limit = Math.max(n.width, Math.min(c.maxWidth, n.width + free));
-      // a note never grows past its group: the width stops at the group's inner edge
-      // and the text takes the height instead
-      let heldByGroup = false;
-      const group = containInGroup(n);
-      if (group) {
-        const inner = group.x + group.width - c.groupPad - n.x;
-        if (inner <= limit + 0.5) { // the group's edge is what stops the width
-          limit = Math.max(n.width, Math.min(limit, inner));
-          heldByGroup = true;
-        }
-      }
+      // The width may go past free space: nodes to the right are pushed over, the
+      // same way nodes below are pushed down, and a group around it widens.
+      containInGroup(n);
+      let limit = Math.max(n.width, c.maxWidth);
+      const heldByGroup = false;
       // Follow the canvas's own design instead of one fixed shape:
       // - a node stacked in a column (same left edge and width as a node above or
       //   below it) keeps its width, so the column stays straight;
-      // - any other node may widen into free space, and the width whose result is
-      //   closest to the node's original proportions wins.
-      const inColumn = columnMates(nodes, n, c).length > 0;
+      // - any other node takes the width whose result is closest to its original
+      //   proportions (kept between 0.6 and 1.8 wide-to-tall, since a tiny
+      //   placeholder card's shape is not a design choice for a long text).
+      // a column is three or more notes stacked on one edge and width; two cards
+      // that merely share the default width are not a column
+      const inColumn = columnMates(nodes, n, c).length >= 2;
       if (inColumn) limit = n.width;
       const orig = originalById.get(n.id) || n;
-      const origRatio = Math.max(0.05, orig.width / Math.max(1, orig.height));
+      // at most twice its original width, so one long note cannot spread the canvas
+      limit = Math.max(n.width, Math.min(limit, orig.width * 2));
+      const origRatio = Math.min(1.8, Math.max(0.6, orig.width / Math.max(1, orig.height)));
       const cands = new Set([n.width]);
       // Two more measurements at most, not a sweep: the text's area stays about the
       // same when it re-wraps, so the width that gives the original proportions is
@@ -363,10 +374,12 @@ async function plan(original, needAt, cfg) {
         const height = m.height > n.height + c.tol ? Math.ceil(m.height + c.pad) : n.height;
         const probeNode = Object.assign({}, n, { width: w });
         const others = nodes.map((o) => (o === n ? probeNode : o));
-        const cost = Math.max(0, height - n.height - roomDown(others, probeNode, c));
-        // how far the new shape is from the original proportions, in steps of 5%
-        const drift = Math.round(Math.abs(Math.log(w / Math.max(1, height) / origRatio)) / 0.05);
-        const score = [m.overflowX > c.tol ? 1 : 0, cost, drift, w];
+        const down = Math.max(0, height - n.height - roomDown(others, probeNode, c));
+        const right = Math.max(0, w - n.width - roomRight(nodes, n, c));
+        // how far the new shape is from the target proportions, in steps of 10%;
+        // then the fewest pixels other nodes have to move; then the narrowest
+        const drift = Math.round(Math.abs(Math.log(w / Math.max(1, height) / origRatio)) / 0.1);
+        const score = [m.overflowX > c.tol ? 1 : 0, drift, down + right, w];
         if (!best || lexLess(score, best.score)) best = { w: w, height: height, score: score, over: m.overflowX };
       }
       if (!best) continue;
@@ -376,12 +389,12 @@ async function plan(original, needAt, cfg) {
       }
       if (best.over > c.tol) report.wide.add(n.id);
       if (best.height > c.maxHeight) report.capped.add(n.id);
-      n.width = best.w;
+      growWidth(nodes, n, best.w, c);
       if (row) {
         row.required = { width: best.w, height: Math.min(best.height, c.maxHeight) };
         row.step = heldByGroup
           ? (best.w > startW ? 'widened to the group edge, then grew down' : 'held by its group, grew down instead')
-          : best.score[1] > 0 ? 'strip (pushed everything below)'
+          : best.score[2] > 0 ? 'pushed neighbours to make room'
           : (best.w > startW ? 'widened into free space' : 'grew into free space below');
       }
       growHeight(nodes, n, Math.max(n.height, Math.min(best.height, c.maxHeight)), c);
@@ -1391,6 +1404,7 @@ module.exports = CanvasAutoFitPlugin;
 module.exports.__test = {
   plan: plan,
   shrinkPlan: shrinkPlan,
+  growWidth: growWidth,
   editingIds: editingIds,
   editableNode: editableNode,
   write: write,

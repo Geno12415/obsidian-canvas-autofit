@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.23
+
+- No more tall strips in a packed canvas: a node that needs room may now widen
+  past its free space (up to twice its original width, within Max width), and
+  the nodes to its right move over, the same way nodes below move down. Groups
+  around it widen with it.
+- The shape it aims for is its original proportions, kept between 0.6 and 1.8
+  wide-to-tall; shape comes first, then the fewest pixels moved.
+- A column now means three or more stacked notes with the same edge and width;
+  two cards that only share the default width no longer lock each other.
+
 ## 1.0.22
 
 - Opening a canvas fits it again even when the same file was open in that tab

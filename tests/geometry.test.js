@@ -224,6 +224,7 @@ test('a note in a column keeps its width so the column stays straight', async ()
   const nodes = [
     { id: 'a', type: 'text', text: long, x: 0, y: 0, width: 240, height: 80 },
     { id: 'b', type: 'text', text: 'short', x: 0, y: 200, width: 240, height: 80 },
+    { id: 'c', type: 'text', text: 'short', x: 0, y: 400, width: 240, height: 80 },
   ];
   const r = await G.plan(nodes, fakeNeed, CFG);
   const m = byId(r.nodes);
@@ -257,4 +258,18 @@ test('fit selection: notes outside the selection keep their size', async () => {
   ];
   const r = await G.plan(nodes, fakeNeed, Object.assign({}, CFG, { skip: new Set(['b']) }));
   assert.strictEqual(byId(r.nodes).get('b').height, 80);
+});
+
+test('a packed row: a long note widens and pushes its right neighbour over instead of becoming a tall strip', async () => {
+  const nodes = [
+    { id: 'a', type: 'text', text: long.repeat(2), x: 0, y: 0, width: 220, height: 60 },
+    { id: 'b', type: 'text', text: 'short', x: 250, y: 0, width: 220, height: 60 },
+  ];
+  const r = await G.plan(nodes, fakeNeed, CFG);
+  const m = byId(r.nodes);
+  const a = m.get('a');
+  assert.ok(a.width > 300, 'widened to ' + a.width);
+  assert.ok(a.height / a.width < 1.8, 'not a tall strip: ' + a.width + 'x' + a.height);
+  assert.ok(m.get('b').x >= a.x + a.width, 'b pushed right');
+  assertNoOverlaps(r.nodes);
 });
