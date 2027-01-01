@@ -11,7 +11,7 @@ opens already fitted, and it fits itself again after you edit a node's text.
    nodes below it further down instead of covering them.
 2. **Evens out rows.** Nodes sitting in the same row all take the height of the
    tallest one, so the row reads as one even band. This is a separate switch and
-   it is on by default.
+   it is off by default.
 3. **Grows the groups.** A group grows to hold every node inside it plus a small
    margin, and groups inside groups grow too, so nothing sticks out of its box.
 

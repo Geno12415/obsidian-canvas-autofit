@@ -374,7 +374,7 @@ function placeGrowth(nodes, ctx, id, w, h, leftward) {
           // pushed one way only: the one that was its relation in the drawing, or
           // the smaller move when it was both below and to the right
           if (dx > 0.5 && (dy <= 0.5 || dx <= dy)) {
-            const col = [o.id].concat(ctx.colMates.get(o.id) || []).filter((k) => k !== a.id && k !== id);
+            const col = [o.id].concat(ctx.colMates.get(o.id) || []).filter((k) => k !== a.id);
             for (const k of col) { const m = byId.get(k); if (m) move(m, dx, 0); }
           } else {
             move(o, 0, dy);
@@ -512,8 +512,10 @@ async function plan(original, needAt, cfg) {
         ctx.parent.get(o.id) === ctx.parent.get(n.id) && Math.abs(o.x - n.x) <= Math.max(c.tol, 2)) : true;
       if (inColumn) limit = n.width;
       const orig = originalById.get(n.id) || n;
-      // at most twice its original width, so one long note cannot spread the canvas
-      limit = Math.max(n.width, Math.min(limit, orig.width * 2));
+      // at most 1.5x the width the user drew (remembered across passes), so one long
+      // note cannot spread the canvas and later edits cannot ratchet it wider
+      const drawn = (c.baseWidths && c.baseWidths.get(n.id)) || orig.width;
+      limit = Math.max(n.width, Math.min(limit, drawn * 1.5));
       const origRatio = Math.min(1.8, Math.max(0.6, orig.width / Math.max(1, orig.height)));
       const cands = new Set([n.width]);
       // Two more measurements at most, not a sweep: the text's area stays about the
@@ -591,6 +593,8 @@ async function plan(original, needAt, cfg) {
     if (nodes.every((n, i) => [n.x, n.y, n.width, n.height].join(',') === snapshot[i])) break;
   }
 
+  report.separated = separateNewOverlaps(original, nodes, c, groupIds);
+
   const changes = nodes.filter((n, i) => ['x', 'y', 'width', 'height'].some((k) => n[k] !== original[i][k]));
   const wrote = new Set(changes.map((n) => n.id));
   for (const row of report.rows) {
@@ -604,6 +608,51 @@ async function plan(original, needAt, cfg) {
   report.wide = Array.from(report.wide);
   report.unmeasured = Array.from(report.unmeasured);
   return { changes: changes, nodes: nodes, report: report };
+}
+
+// Last check before writing: no two siblings (notes or whole groups) may overlap
+// unless the user drew them overlapping. Only ever pushes right or down, so it
+// settles; a group moves together with everything inside it.
+function separateNewOverlaps(original, nodes, cfg, groupIds) {
+  const c = Object.assign({}, CFG, cfg);
+  const groups = original.filter((n) => n.type === 'group');
+  const parent = new Map(original.map((n) => [n.id, parentGroupOf(n, groups)]));
+  const was = new Map(original.map((n) => [n.id, n]));
+  const buckets = new Map();
+  for (const n of nodes) {
+    const key = parent.get(n.id) || '';
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(n);
+  }
+  const move = (n, dx, dy) => {
+    n.x += dx; n.y += dy;
+    for (const m of nodes) if (parent.get(m.id) === n.id) move(m, dx, dy);
+  };
+  let pushes = 0;
+  for (let round = 0; round < 200; round++) {
+    let any = false;
+    for (const list of buckets.values()) {
+      for (let i = 0; i < list.length; i++) {
+        for (let j = i + 1; j < list.length; j++) {
+          let a = list[i], b = list[j];
+          const A = was.get(a.id), B = was.get(b.id);
+          if (!rectsOverlap(a, b, 0.5) || rectsOverlap(A, B, 0.5)) continue;
+          // keep the order of the drawing: the one that was lower / further right moves
+          const stacked = B.y >= A.y + A.height || A.y >= B.y + B.height;
+          if (stacked ? B.y < A.y : B.x < A.x) { const t = a; a = b; b = t; }
+          const dx = a.x + a.width + c.gap - b.x;
+          const dy = a.y + a.height + c.gap - topOf(b, c);
+          if (stacked || (dy > 0 && (dx <= 0 || dy < dx))) move(b, 0, dy);
+          else move(b, dx, 0);
+          any = true;
+          pushes++;
+        }
+      }
+    }
+    if (!any) break;
+    fitGroups(nodes, c, groupIds);
+  }
+  return pushes;
 }
 
 // Shrink the chosen notes to the height their text needs at their current width.
@@ -784,7 +833,14 @@ async function runPass(env, view, cfg, why) {
     const only = cfg.only instanceof Set ? cfg.only : new Set(cfg.only);
     skipIds = editing.concat(before.filter((n) => isNoteNode(n) && !only.has(n.id)).map((n) => n.id));
   }
-  const planCfg = Object.assign({}, cfg, { skip: skipIds });
+  const path = (view.file && view.file.path) || '';
+  const remembered = (env.widths && env.widths[path]) || {};
+  const baseWidths = new Map();
+  for (const n of before) {
+    const r = remembered[n.id];
+    if (r && r.set === n.width) baseWidths.set(n.id, r.base); // a manual resize resets it
+  }
+  const planCfg = Object.assign({}, cfg, { skip: skipIds, baseWidths: baseWidths });
   const planner = cfg.mode === 'shrink' ? shrinkPlan : plan;
 
   // A canvas that moves while it is being measured is normal on a phone (panning,
@@ -805,8 +861,14 @@ async function runPass(env, view, cfg, why) {
   // so a node the user moved or resized in the meantime keeps their change.
   // the plugin may have been disabled while this pass was measuring: write nothing then
   if (env.unloaded) return null;
-  const safe = stillAsPlanned(result.changes, base, canvas.getData().nodes);
+  let safe = stillAsPlanned(result.changes, base, canvas.getData().nodes);
+  // never move the card under the user's fingers. Writing only part of a layout
+  // could overlap, so wait: the idle poll fits the canvas when the edit ends.
+  const deferred = safe.some((b) => editing.includes(b.id));
+  if (deferred) safe = [];
   write(canvas, safe);
+  rememberWidths(env, path, base, safe);
+  result.report.deferred = deferred;
 
   result.report.ms = Date.now() - startedAt;
   result.report.editing = editing;
@@ -820,6 +882,22 @@ async function runPass(env, view, cfg, why) {
     }),
   };
   return result.report;
+}
+
+// drawn width per node, so the 1.5x limit is measured from what the user drew
+function rememberWidths(env, path, base, written) {
+  const was = new Map(base.map((n) => [n.id, n]));
+  let changed = false;
+  for (const b of written) {
+    const o = was.get(b.id);
+    if (!o || o.width === b.width || o.type === 'group') continue;
+    if (!env.widths) env.widths = {};
+    const file = env.widths[path] || (env.widths[path] = {});
+    const r = file[b.id];
+    file[b.id] = { base: r && r.set === o.width ? r.base : o.width, set: b.width };
+    changed = true;
+  }
+  if (changed && env.saveWidths) env.saveWidths();
 }
 
 function install(plugin, env, cfg) {
@@ -855,6 +933,10 @@ function install(plugin, env, cfg) {
       if (report) {
         if (plugin.reports) plugin.reports.set(view, report);
         plugin.lastReport = report; // survives the view being recreated
+        if (report.capped && report.capped.length && !view.__cafCapWarned) {
+          view.__cafCapWarned = true;
+          new Notice('Canvas Auto-Fit: ' + report.capped.length + ' node(s) reached the height limit; some text is still hidden.');
+        }
         const wrote = report.undo ? report.undo.nodes.length : 0;
         record(view, wrote ? 'wrote' : 'ran', wrote ? wrote + ' node(s) written' : 'nothing needed changing', { ms: ms });
         // an edited node was left alone: wait for the edit to end, checking only
@@ -951,6 +1033,16 @@ function install(plugin, env, cfg) {
   };
 
   const scan = () => plugin.app.workspace.getLeavesOfType('canvas').forEach((l) => open(l.view));
+  if (plugin.app.vault && plugin.app.vault.on) {
+    plugin.registerEvent(plugin.app.vault.on('modify', (file) => {
+      for (const leaf of plugin.app.workspace.getLeavesOfType('canvas')) {
+        try {
+          const nodes = leaf.view.canvas.getData().nodes;
+          if (nodes.some((n) => n.type === 'file' && n.file === file.path)) later(leaf.view);
+        } catch (e) { /* view not loaded yet */ }
+      }
+    }));
+  }
   plugin.app.workspace.onLayoutReady(scan);
   for (const ev of ['layout-change', 'active-leaf-change', 'file-open']) plugin.registerEvent(plugin.app.workspace.on(ev, scan));
   return { fitNow: run }; // wire to the manual command
@@ -1365,6 +1457,11 @@ class CanvasAutoFitPlugin extends obsidian.Plugin {
     this.reports = new WeakMap();
     this.status = { loadedAt: Date.now(), attempts: 0, last: null, hookError: null, errors: [] };
     this.env = { app: this.app, MarkdownRenderer: MarkdownRenderer, Component: Component, measureCache: new Map(), unloaded: false };
+    this.env.widths = this.settings.widths || {};
+    this.env.saveWidths = () => {
+      this.settings.widths = this.env.widths;
+      this.saveData(this.settings);
+    };
     // a theme, font or snippet change changes every measurement
     this.registerEvent(this.app.workspace.on('css-change', () => this.env.measureCache.clear()));
     this.register(() => { this.env.unloaded = true; this.env.measureCache.clear(); window.clearTimeout(this.settingsTimer); });
@@ -1602,6 +1699,8 @@ module.exports.__test = {
   centringSpace: centringSpace,
   stillAsPlanned: stillAsPlanned,
   fitGroups: fitGroups,
+  separateNewOverlaps: separateNewOverlaps,
+  rememberWidths: rememberWidths,
   coreConfigOf: coreConfigOf,
   hashText: hashText,
   cacheGet: cacheGet,

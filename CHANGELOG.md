@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.25
+
+- Fixed: a node growing down into the card on its left could be left on top of it.
+- A final check separates any overlap the layout would have introduced; overlaps
+  you drew yourself are left alone.
+- A node widens to at most 1.5x the width you drew (was 2x), and repeated edits
+  no longer widen it again.
+- The card being typed in is never moved; the canvas is fitted when you finish.
+- Editing a note refits the canvases that show it.
+- A notice appears when a node reaches the height limit.
+
 ## 1.0.24
 
 - New layout engine: a node that needs room moves only what is in its way.

@@ -20,7 +20,7 @@ typing in.
 ## Settings
 
 - **Auto-fit canvas nodes** — the main switch, on by default.
-- **Row symmetry** — on by default. Off means each node keeps its own content height.
+- **Match heights in a row** — off by default: each node keeps its own content height.
 - **Widest a node may grow** — 640 by default.
 - **Space between nodes** — 24 by default.
 - **Margin inside groups** — 24 by default.
