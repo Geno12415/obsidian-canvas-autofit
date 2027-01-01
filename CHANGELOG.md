@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.22
+
+- Opening a canvas fits it again even when the same file was open in that tab
+  before, or was changed on disk or by sync (it used to wait for a text edit).
+- A canvas that was not ready on open is retried instead of skipped, and nodes
+  that could not be measured on the first pass get one more try.
+- Faster: a node that needs to widen is measured at most 3 times (current width,
+  the width that keeps its proportions, the widest allowed) instead of 6.
+
 ## 1.0.21
 
 - New commands: "Fit selected nodes" and "Shrink selected nodes to fit their text"

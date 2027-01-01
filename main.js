@@ -338,7 +338,15 @@ async function plan(original, needAt, cfg) {
       const orig = originalById.get(n.id) || n;
       const origRatio = Math.max(0.05, orig.width / Math.max(1, orig.height));
       const cands = new Set([n.width]);
-      for (let k = 1; k <= 5; k++) cands.add(Math.ceil(n.width + ((limit - n.width) * k) / 5));
+      // Two more measurements at most, not a sweep: the text's area stays about the
+      // same when it re-wraps, so the width that gives the original proportions is
+      // roughly sqrt(area * ratio). Try that and the widest allowed.
+      if (limit > n.width) {
+        const area = n.width * Math.max(1, now.height + c.pad);
+        const guess = Math.ceil(Math.sqrt(area * origRatio));
+        cands.add(Math.max(n.width, Math.min(limit, guess)));
+        cands.add(Math.ceil(limit));
+      }
       // a token that cannot wrap (a URL, a file name) needs a width that fits it:
       // widen until the overflow is gone, so the width lands on its fixed point
       let widest = Math.max.apply(null, Array.from(cands));
@@ -691,7 +699,16 @@ function install(plugin, env, cfg) {
   const open = async (view) => {
 
     const path = view.file && view.file.path;
-    if (!path || (seen.get(view) || {}).path === path) return;
+    if (!path) return;
+    const prev = seen.get(view);
+    if (prev && prev.path === path) {
+      // the same file again (reopened in this tab, or changed on disk / by sync):
+      // fit again only when its text differs from what was last fitted
+      let t = '';
+      try { t = textOf(view); } catch (e) { return; }
+      if (t && t !== prev.text) { prev.text = t; later(view); }
+      return;
+    }
     // wait for canvas DATA and a visible pane, not for node content; view.canvas
     // does not exist until the canvas view finishes loading, so it is guarded
     if (waiting.has(view)) return;
@@ -705,6 +722,8 @@ function install(plugin, env, cfg) {
     } finally { waiting.delete(view); }
     if (!ready()) {
       record(view, 'skipped', 'the canvas was not ready yet (no nodes or no width after 10 s)');
+      // try again when it shows up (a tab opened in the background, a slow phone)
+      window.setTimeout(() => { if (view.containerEl.isConnected) open(view); }, 2000);
       return;
     }
     const state = { path: path, text: '' };
@@ -729,7 +748,12 @@ function install(plugin, env, cfg) {
         if (plugin.status) plugin.status.hookError = String((e && e.message) || e);
       }
     }
-    run(view);
+    const first = await run(view);
+    // a node whose text was not ready on the first pass is measured once more a
+    // moment later; a canvas that already fits costs nothing (cached, no write)
+    if (!first || (first.unmeasured && first.unmeasured.length)) window.setTimeout(() => {
+      if (view.containerEl.isConnected) run(view);
+    }, 1200);
   };
 
   const scan = () => plugin.app.workspace.getLeavesOfType('canvas').forEach((l) => open(l.view));
