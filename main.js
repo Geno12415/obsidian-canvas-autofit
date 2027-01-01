@@ -204,6 +204,17 @@ function roomDown(nodes, n, c) {
 }
 
 
+function roomLeft(nodes, n, c) {
+  let room = Infinity;
+  for (const o of nodes) {
+    if (contains(o, n)) room = Math.min(room, n.x - (o.x + c.groupPad));
+    else if (o !== n && o.x + o.width <= n.x && hits(topOf(n, c), n.y + n.height - topOf(n, c), topOf(o, c), o.y + o.height - topOf(o, c))) {
+      room = Math.min(room, n.x - (o.x + o.width) - c.gap);
+    }
+  }
+  return Math.max(0, room);
+}
+
 function roomRight(nodes, n, c) {
   const right = n.x + n.width;
   let room = Infinity;
@@ -253,6 +264,158 @@ function growHeight(nodes, n, height, c) {
   n.height = height;
 }
 
+// ---------- 2b. LOCAL PUSH: make room for one node without reshaping the canvas ----------
+// Built once per pass from the layout as the user drew it. Every relation below
+// (who is under whom, who shares a column) comes from that drawing, never from
+// the half-fitted state, so a pass cannot invent structure that was not there.
+function layoutContext(original, cfg) {
+  const c = Object.assign({}, CFG, cfg);
+  const groups = original.filter((n) => n.type === 'group');
+  const parent = new Map();
+  for (const n of original) parent.set(n.id, parentGroupOf(n, groups));
+  const children = new Map();
+  for (const [id, p] of parent) {
+    if (!p) continue;
+    if (!children.has(p)) children.set(p, []);
+    children.get(p).push(id);
+  }
+  const orig = new Map(original.map((n) => [n.id, Object.assign({}, n)]));
+  // columns: same parent, same left edge, stacked, chained within a few gaps
+  const colMates = new Map();
+  const t = Math.max(c.tol, 2);
+  const limit = Math.max(c.gap * 4, 96);
+  for (const n of original) {
+    const same = original.filter((o) => o !== n && parent.get(o.id) === parent.get(n.id) && Math.abs(o.x - n.x) <= t);
+    // chain up and down from n
+    const mates = new Set();
+    const walk = (from) => {
+      for (const o of same) {
+        if (mates.has(o.id) || o === n) continue;
+        const gapBelow = o.y - (from.y + from.height), gapAbove = from.y - (o.y + o.height);
+        if ((gapBelow >= -t && gapBelow <= limit) || (gapAbove >= -t && gapAbove <= limit)) { mates.add(o.id); walk(o); }
+      }
+    };
+    walk(n);
+    colMates.set(n.id, Array.from(mates));
+  }
+  return { c, parent, children, orig, colMates };
+}
+
+function descendantsOf(ctx, id, out) {
+  for (const k of ctx.children.get(id) || []) { out.add(k); descendantsOf(ctx, k, out); }
+  return out;
+}
+
+// Grow node `id` to w x h, then push only what is in the way: a node that was
+// under something that grew moves down just enough; a node that was to its right
+// moves right just enough, and takes its column with it so the column stays
+// straight. Everything else keeps its place. Groups grow to keep their members.
+function placeGrowth(nodes, ctx, id, w, h, leftward) {
+  const c = ctx.c;
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const n = byId.get(id);
+  // growing leftward keeps the right edge where it is (only into free space)
+  if (leftward && w > n.width) n.x -= w - n.width;
+  n.width = Math.max(n.width, w);
+  n.height = Math.max(n.height, h);
+  const top = (o) => topOf(o, c);
+  const move = (o, dx, dy) => {
+    const set = descendantsOf(ctx, o.id, new Set([o.id]));
+    for (const k of set) { const m = byId.get(k); if (m) { m.x += dx; m.y += dy; } }
+  };
+  const growGroups = () => {
+    let grew = false;
+    const gs = nodes.filter((g) => g.type === 'group')
+      .sort((a, b) => descendantsOf(ctx, a.id, new Set()).size - descendantsOf(ctx, b.id, new Set()).size);
+    for (const g of gs) {
+      for (const k of ctx.children.get(g.id) || []) {
+        const m = byId.get(k);
+        if (!m) continue;
+        const head = m.type === 'file' || m.type === 'group' ? Math.max(c.groupPad, c.header) : c.groupPad;
+        const right = m.x + m.width + c.groupPad - (g.x + g.width);
+        const bottom = m.y + m.height + c.groupPad - (g.y + g.height);
+        if (right > 0.5) { g.width += right; grew = true; }
+        if (bottom > 0.5) { g.height += bottom; grew = true; }
+        if (m.y - head < g.y - 0.5) { const d = g.y - (m.y - head); g.y -= d; g.height += d; grew = true; }
+        if (m.x - c.groupPad < g.x - 0.5) { const d = g.x - (m.x - c.groupPad); g.x -= d; g.width += d; grew = true; }
+      }
+    }
+    return grew;
+  };
+  const buckets = new Map();
+  for (const m of nodes) {
+    const p = ctx.parent.get(m.id) || '';
+    if (!buckets.has(p)) buckets.set(p, []);
+    buckets.get(p).push(m);
+  }
+  growGroups();
+  for (let iter = 0; iter < 200; iter++) {
+    let changed = false;
+    for (const list of buckets.values()) {
+      for (const a of list) {
+        const A = ctx.orig.get(a.id);
+        if (!A) continue;
+        for (const o of list) {
+          if (o === a) continue;
+          const O = ctx.orig.get(o.id);
+          if (!O) continue;
+          const below = top(O) >= A.y + A.height - c.tol;
+          const right = O.x >= A.x + A.width - c.tol;
+          if (!below && !right) continue;
+          // a pushed node keeps the spacing it was drawn with (up to 3 gaps), so a
+          // flowchart keeps its rhythm; a wider gap is free space and is used up
+          const gapB = Math.max(0, Math.min(c.gap * (c.rhythm == null ? 3 : c.rhythm), top(O) - (A.y + A.height)));
+          const gapR = Math.max(0, Math.min(c.gap * (c.rhythm == null ? 3 : c.rhythm), O.x - (A.x + A.width)));
+          const hOver = hits(a.x, a.width, o.x, o.width);
+          const vOver = hits(top(a), a.y + a.height - top(a), top(o), o.y + o.height - top(o));
+          const dy = below && hOver ? a.y + a.height + gapB - top(o) : 0;
+          const dx = right && vOver ? a.x + a.width + gapR - o.x : 0;
+          if (dy <= 0.5 && dx <= 0.5) continue;
+          // pushed one way only: the one that was its relation in the drawing, or
+          // the smaller move when it was both below and to the right
+          if (dx > 0.5 && (dy <= 0.5 || dx <= dy)) {
+            const col = [o.id].concat(ctx.colMates.get(o.id) || []).filter((k) => k !== a.id && k !== id);
+            for (const k of col) { const m = byId.get(k); if (m) move(m, dx, 0); }
+          } else {
+            move(o, 0, dy);
+          }
+          changed = true;
+        }
+      }
+    }
+    if (growGroups()) changed = true;
+    if (!changed) break;
+  }
+  return nodes;
+}
+
+// What a change costs the design: how far other nodes moved, how much bigger the
+// canvas got, and how far the grown node is from the shape it was drawn with.
+function growthCost(before, after, id, ctx) {
+  const A = new Map(after.map((n) => [n.id, n]));
+  let dist = 0;
+  for (const b of before) {
+    if (b.id === id) continue;
+    const a = A.get(b.id);
+    dist += Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+  }
+  const box = (ns) => {
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    for (const n of ns) { x1 = Math.min(x1, n.x); y1 = Math.min(y1, n.y); x2 = Math.max(x2, n.x + n.width); y2 = Math.max(y2, n.y + n.height); }
+    return (x2 - x1) * (y2 - y1);
+  };
+  // how much the canvas spread beyond the grown node itself: pushes that move
+  // other nodes outwards. A node growing into open space costs nothing here.
+  const self = A.get(id);
+  const base = box(before.map((n) => (n.id === id ? self : n)));
+  const grew = Math.max(0, box(after) / Math.max(1, base) - 1);
+  const O = ctx.orig.get(id), n = A.get(id);
+  const target = Math.min(1.8, Math.max(0.6, O.width / Math.max(1, O.height)));
+  const drift = Math.abs(Math.log(n.width / Math.max(1, n.height) / target));
+  const W = ctx.c.weights || {};
+  return (W.dist == null ? 1 : W.dist) * dist + (W.area == null ? 2000 : W.area) * grew + (W.drift == null ? 1500 : W.drift) * drift;
+}
+
 // needAt(node, width) -> {height, overflowX} | null
 // One pass is one sweep plus symmetry, repeated until nothing moves. Every
 // iteration only grows, and growth is bounded by maxWidth/maxHeight, so it
@@ -273,6 +436,7 @@ async function plan(original, needAt, cfg) {
     }
   }
   const originalById = new Map(original.map((n) => [n.id, n]));
+  const ctx = c.layout === 'strip' ? null : layoutContext(original, c);
   const byId = () => {
     const m = new Map();
     for (const n of nodes) m.set(n.id, n);
@@ -343,6 +507,9 @@ async function plan(original, needAt, cfg) {
       // a column is three or more notes stacked on one edge and width; two cards
       // that merely share the default width are not a column
       const inColumn = columnMates(nodes, n, c).length >= 2;
+      // a node whose left edge lines up with another's never grows leftward
+      const leftAligned = ctx ? nodes.some((o) => o !== n && o.type !== 'group' &&
+        ctx.parent.get(o.id) === ctx.parent.get(n.id) && Math.abs(o.x - n.x) <= Math.max(c.tol, 2)) : true;
       if (inColumn) limit = n.width;
       const orig = originalById.get(n.id) || n;
       // at most twice its original width, so one long note cannot spread the canvas
@@ -357,6 +524,11 @@ async function plan(original, needAt, cfg) {
         const guess = Math.ceil(Math.sqrt(area * origRatio));
         cands.add(Math.max(n.width, Math.min(limit, guess)));
         cands.add(Math.ceil(limit));
+        // and the widest it can be without moving anything
+        const free = Math.floor(n.width + roomRight(nodes, n, c));
+        if (free > n.width && free < limit) cands.add(free);
+        const freeL = Math.floor(n.width + roomLeft(nodes, n, c));
+        if (freeL > n.width && freeL < limit) cands.add(freeL);
       }
       // a token that cannot wrap (a URL, a file name) needs a width that fits it:
       // widen until the overflow is gone, so the width lands on its fixed point
@@ -371,32 +543,41 @@ async function plan(original, needAt, cfg) {
       for (const w of Array.from(cands).sort((a, b) => a - b)) {
         const m = w === n.width ? now : await needAt(n, w);
         if (!m) continue;
-        const height = m.height > n.height + c.tol ? Math.ceil(m.height + c.pad) : n.height;
-        const probeNode = Object.assign({}, n, { width: w });
-        const others = nodes.map((o) => (o === n ? probeNode : o));
-        const down = Math.max(0, height - n.height - roomDown(others, probeNode, c));
-        const right = Math.max(0, w - n.width - roomRight(nodes, n, c));
-        // how far the new shape is from the target proportions, in steps of 10%;
-        // then the fewest pixels other nodes have to move; then the narrowest
-        const drift = Math.round(Math.abs(Math.log(w / Math.max(1, height) / origRatio)) / 0.1);
-        const score = [m.overflowX > c.tol ? 1 : 0, drift, down + right, w];
-        if (!best || lexLess(score, best.score)) best = { w: w, height: height, score: score, over: m.overflowX };
+        const height = Math.min(c.maxHeight, m.height > n.height + c.tol ? Math.ceil(m.height + c.pad) : n.height);
+        let score, sim = null;
+        if (ctx) {
+          sim = placeGrowth(nodes.map((o) => Object.assign({}, o)), ctx, n.id, w, height);
+          score = [m.overflowX > c.tol ? 1 : 0, growthCost(nodes, sim, n.id, ctx), w];
+          // the same width grown to the left, when that side has the room for it
+          if (w > n.width && roomLeft(nodes, n, c) >= w - n.width && !leftAligned) {
+            const simL = placeGrowth(nodes.map((o) => Object.assign({}, o)), ctx, n.id, w, height, true);
+            const scoreL = [score[0], growthCost(nodes, simL, n.id, ctx), w];
+            if (lexLess(scoreL, score)) { sim = simL; score = scoreL; }
+          }
+        } else {
+          const probeNode = Object.assign({}, n, { width: w });
+          const others = nodes.map((o) => (o === n ? probeNode : o));
+          const down = Math.max(0, height - n.height - roomDown(others, probeNode, c));
+          const right = Math.max(0, w - n.width - roomRight(nodes, n, c));
+          const drift = Math.round(Math.abs(Math.log(w / Math.max(1, height) / origRatio)) / 0.1);
+          score = [m.overflowX > c.tol ? 1 : 0, drift, down + right, w];
+        }
+        if (!best || lexLess(score, best.score)) best = { w: w, height: height, score: score, over: m.overflowX, sim: sim, fullHeight: Math.ceil(m.height + c.pad) };
       }
       if (!best) continue;
-      if (heldByGroup) {
-        report.groupHeld.add(n.id);
-        if (row) row.heldByGroup = true;
-      }
       if (best.over > c.tol) report.wide.add(n.id);
-      if (best.height > c.maxHeight) report.capped.add(n.id);
-      growWidth(nodes, n, best.w, c);
+      if (best.fullHeight > c.maxHeight) report.capped.add(n.id);
+      const moved = best.sim ? best.sim.some((o, i) => o.id !== n.id && (o.x !== nodes[i].x || o.y !== nodes[i].y)) : false;
       if (row) {
-        row.required = { width: best.w, height: Math.min(best.height, c.maxHeight) };
-        row.step = heldByGroup
-          ? (best.w > startW ? 'widened to the group edge, then grew down' : 'held by its group, grew down instead')
-          : best.score[2] > 0 ? 'pushed neighbours to make room'
+        row.required = { width: best.w, height: best.height };
+        row.step = moved ? 'made room by moving the nodes in its way'
           : (best.w > startW ? 'widened into free space' : 'grew into free space below');
       }
+      if (best.sim) {
+        best.sim.forEach((o, i) => Object.assign(nodes[i], o));
+        continue;
+      }
+      growWidth(nodes, n, best.w, c);
       growHeight(nodes, n, Math.max(n.height, Math.min(best.height, c.maxHeight)), c);
     }
   };
@@ -1405,6 +1586,9 @@ module.exports.__test = {
   plan: plan,
   shrinkPlan: shrinkPlan,
   growWidth: growWidth,
+  roomLeft: roomLeft,
+  placeGrowth: placeGrowth,
+  layoutContext: layoutContext,
   editingIds: editingIds,
   editableNode: editableNode,
   write: write,

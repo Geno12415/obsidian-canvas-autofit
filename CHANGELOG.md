@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.24
+
+- New layout engine: a node that needs room moves only what is in its way.
+  - Growing down pushes only the cards directly underneath (and what they would
+    then hit). Cards under its neighbours stay where they are, so no empty bands
+    open up across the canvas.
+  - Widening pushes the cards to its right, and each pushed card takes its
+    column with it, so columns stay straight.
+  - Pushed cards keep the spacing they were drawn with (up to 3 gaps); wider
+    gaps are free space and get used first.
+  - It can also grow leftward into free space, unless its left edge lines up
+    with another card.
+  - Each option (current width, the width that keeps its proportions, the widest
+    free width, the widest allowed) is tried on a copy and scored on how far other
+    cards move, how much the canvas spreads, and how far the shape drifts.
+- tests/bench: 10 reference canvases (kanban, grid, flowchart, mind map,
+  timeline, nested groups, masonry, mosaic, sparse, the test canvas) with
+  design-damage metrics; `npm run bench`. Against 1.0.23: nodes moved 65 -> 53,
+  distance moved 17032 -> 9697 px, canvas growth 14.49 -> 14.19, no overlaps,
+  column alignment broken in 4 pairs (row alignment is given up on purpose when
+  a card below is pushed down).
+
 ## 1.0.23
 
 - No more tall strips in a packed canvas: a node that needs room may now widen

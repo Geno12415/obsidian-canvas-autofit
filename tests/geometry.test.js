@@ -273,3 +273,34 @@ test('a packed row: a long note widens and pushes its right neighbour over inste
   assert.ok(m.get('b').x >= a.x + a.width, 'b pushed right');
   assertNoOverlaps(r.nodes);
 });
+
+test('local push: growing down moves only the card underneath, not the cards under its neighbours', async () => {
+  const nodes = [
+    { id: 'a', type: 'text', text: long.repeat(2), x: 0, y: 0, width: 240, height: 80 },
+    { id: 'b', type: 'text', text: 'short', x: 280, y: 0, width: 240, height: 80 },
+    { id: 'a2', type: 'text', text: 'short', x: 0, y: 120, width: 240, height: 80 },
+    { id: 'b2', type: 'text', text: 'short', x: 280, y: 120, width: 240, height: 80 },
+    { id: 'a3', type: 'text', text: 'short', x: 0, y: 240, width: 240, height: 80 },
+  ];
+  const r = await G.plan(nodes, fakeNeed, CFG);
+  const m = byId(r.nodes);
+  assert.strictEqual(m.get('b2').y, 120, 'the neighbour column stays');
+  assert.ok(m.get('a2').y > 120, 'the card under it moved down');
+  assert.strictEqual(m.get('a2').y - (m.get('a').y + m.get('a').height), 40, 'keeps the 40 px spacing it was drawn with');
+  assertNoOverlaps(r.nodes);
+});
+
+test('local push: a card pushed right takes its column with it', async () => {
+  const nodes = [
+    { id: 'a', type: 'text', text: long.repeat(2), x: 0, y: 0, width: 220, height: 60 },
+    { id: 'b', type: 'text', text: 'short', x: 250, y: 0, width: 220, height: 60 },
+    { id: 'b2', type: 'text', text: 'short', x: 250, y: 100, width: 220, height: 60 },
+    { id: 'wall', type: 'text', text: 'short', x: -250, y: 0, width: 220, height: 400 },
+  ];
+  const r = await G.plan(nodes, fakeNeed, CFG);
+  const m = byId(r.nodes);
+  assert.ok(m.get('b').x > 250, 'b pushed right');
+  assert.strictEqual(m.get('b2').x, m.get('b').x, 'column stays straight');
+  assert.strictEqual(m.get('wall').x, -250, 'the node on the other side stays');
+  assertNoOverlaps(r.nodes);
+});
