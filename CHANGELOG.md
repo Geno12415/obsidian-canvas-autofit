@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.19
+
+- "Row symmetry" is now "Match heights in a row" and is off by default: a node
+  grows only as much as its own text needs, instead of stretching to the tallest
+  node beside it. Existing installs are switched off once; turn it on in settings
+  to get the old behaviour.
+
 ## 1.0.18
 
 - New command "Pause or resume auto-fit": run it once to stop all automatic

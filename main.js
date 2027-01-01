@@ -34,7 +34,8 @@ async function appVersionOf(app) {
 
 const DEFAULTS = {
   enabled: true,
-  symmetry: true,
+  symmetry: false,
+  settingsVersion: 2,
   maxWidth: 640,
   maxHeight: 4000,
   gap: 24,
@@ -1218,7 +1219,14 @@ class CanvasAutoFitPlugin extends obsidian.Plugin {
   }
 
   async loadSettings() {
-    this.settings = Object.assign({}, DEFAULTS, await this.loadData());
+    const saved = (await this.loadData()) || {};
+    this.settings = Object.assign({}, DEFAULTS, saved);
+    // 1.0.19: row matching is off by default. Settings saved before then carry the
+    // old default (on), so turn it off once; a choice made after this is kept.
+    if (!saved.settingsVersion || saved.settingsVersion < 2) {
+      this.settings.symmetry = false;
+      this.settings.settingsVersion = 2;
+    }
   }
 
   async saveSettings() {
@@ -1253,8 +1261,8 @@ class CanvasAutoFitSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName('Row symmetry')
-      .setDesc('Nodes in the same row all take the height of the tallest one. Turn off and each node keeps its own height.')
+      .setName('Match heights in a row')
+      .setDesc('Off (default): each node grows only as much as its own text needs. On: every node in a row also grows to the height of the tallest one, even with empty space inside.')
       .addToggle((t) =>
         t.setValue(!!this.plugin.settings.symmetry).onChange(async (v) => {
           this.plugin.settings.symmetry = v;

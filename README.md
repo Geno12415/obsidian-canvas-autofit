@@ -27,7 +27,7 @@ already fitted changes nothing and adds nothing to the undo history.
 | Setting | Default | What it means |
 | --- | --- | --- |
 | Auto-fit canvas nodes | on | The main switch. Off means the plugin does nothing. |
-| Row symmetry | on | Off: each node keeps its own content height instead of matching its row. |
+| Match heights in a row | off | On: every node in a row also grows to the height of the tallest one. |
 | Widest a node may grow | 640 | Long text widens up to this, then only gets taller. |
 | Tallest a node may grow | 4000 | A node never grows taller than this. |
 | Space between nodes | 24 | Gap left between nodes when one is pushed aside. |
