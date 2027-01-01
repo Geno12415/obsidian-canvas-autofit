@@ -215,6 +215,15 @@ function roomRight(nodes, n, c) {
   return Math.max(0, room);
 }
 
+// Notes that share this note's column: same left edge and width (within tol),
+// stacked above or below it with no vertical overlap.
+function columnMates(nodes, n, c) {
+  const t = Math.max(c.tol, 2);
+  return nodes.filter((o) => o !== n && isNoteNode(o) &&
+    Math.abs(o.x - n.x) <= t && Math.abs(o.width - n.width) <= t &&
+    (o.y >= n.y + n.height || o.y + o.height <= n.y));
+}
+
 // Grow one node. If the free space is not enough, insert a horizontal strip at its
 // bottom edge: everything below moves down, every group crossing the line stretches.
 function growHeight(nodes, n, height, c) {
@@ -248,6 +257,7 @@ async function plan(original, needAt, cfg) {
       if (gid) groupIds.set(n.id, gid);
     }
   }
+  const originalById = new Map(original.map((n) => [n.id, n]));
   const byId = () => {
     const m = new Map();
     for (const n of nodes) m.set(n.id, n);
@@ -317,8 +327,17 @@ async function plan(original, needAt, cfg) {
           heldByGroup = true;
         }
       }
-      const cands = new Set();
-      for (const w of [n.width, n.width * 1.25, n.width * 1.5]) cands.add(Math.ceil(Math.min(w, limit)));
+      // Follow the canvas's own design instead of one fixed shape:
+      // - a node stacked in a column (same left edge and width as a node above or
+      //   below it) keeps its width, so the column stays straight;
+      // - any other node may widen into free space, and the width whose result is
+      //   closest to the node's original proportions wins.
+      const inColumn = columnMates(nodes, n, c).length > 0;
+      if (inColumn) limit = n.width;
+      const orig = originalById.get(n.id) || n;
+      const origRatio = Math.max(0.05, orig.width / Math.max(1, orig.height));
+      const cands = new Set([n.width]);
+      for (let k = 1; k <= 5; k++) cands.add(Math.ceil(n.width + ((limit - n.width) * k) / 5));
       // a token that cannot wrap (a URL, a file name) needs a width that fits it:
       // widen until the overflow is gone, so the width lands on its fixed point
       let widest = Math.max.apply(null, Array.from(cands));
@@ -336,7 +355,9 @@ async function plan(original, needAt, cfg) {
         const probeNode = Object.assign({}, n, { width: w });
         const others = nodes.map((o) => (o === n ? probeNode : o));
         const cost = Math.max(0, height - n.height - roomDown(others, probeNode, c));
-        const score = [m.overflowX > c.tol ? 1 : 0, cost, w];
+        // how far the new shape is from the original proportions, in steps of 5%
+        const drift = Math.round(Math.abs(Math.log(w / Math.max(1, height) / origRatio)) / 0.05);
+        const score = [m.overflowX > c.tol ? 1 : 0, cost, drift, w];
         if (!best || lexLess(score, best.score)) best = { w: w, height: height, score: score, over: m.overflowX };
       }
       if (!best) continue;
@@ -1298,6 +1319,7 @@ module.exports.__test = {
   repairOverlaps: repairOverlaps,
   findOverlaps: findOverlaps,
   applySymmetry: applySymmetry,
+  columnMates: columnMates,
   siblingRows: siblingRows,
   formatReport: formatReport,
   centringSpace: centringSpace,

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.20
+
+- Growth follows the canvas's own design instead of only getting taller: a node
+  may widen into free space, and the width that keeps it closest to its original
+  proportions wins. A node stacked in a column (same left edge and width as its
+  neighbour) keeps its width so the column stays straight.
+
 ## 1.0.19
 
 - "Row symmetry" is now "Match heights in a row" and is off by default: a node

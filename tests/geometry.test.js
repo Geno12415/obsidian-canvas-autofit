@@ -211,3 +211,29 @@ test('runPass writes nothing after the plugin was disabled mid-pass', async () =
   assert.strictEqual(report, null);
   assert.strictEqual(view.data[0].height, 80);
 });
+
+test('a wide note keeps a wide shape: it widens into free space instead of becoming a tall strip', async () => {
+  const nodes = [{ id: 'a', type: 'text', text: long, x: 0, y: 0, width: 240, height: 80 }];
+  const r = await G.plan(nodes, fakeNeed, CFG);
+  const a = byId(r.nodes).get('a');
+  assert.ok(a.width > 240, 'widened, got ' + a.width);
+  assert.ok(a.width / a.height > 1, 'still wider than tall: ' + a.width + 'x' + a.height);
+});
+
+test('a note in a column keeps its width so the column stays straight', async () => {
+  const nodes = [
+    { id: 'a', type: 'text', text: long, x: 0, y: 0, width: 240, height: 80 },
+    { id: 'b', type: 'text', text: 'short', x: 0, y: 200, width: 240, height: 80 },
+  ];
+  const r = await G.plan(nodes, fakeNeed, CFG);
+  const m = byId(r.nodes);
+  assert.strictEqual(m.get('a').width, 240);
+  assertNoOverlaps(r.nodes);
+});
+
+test('a tall narrow note keeps its tall proportions', async () => {
+  const nodes = [{ id: 'a', type: 'text', text: long, x: 0, y: 0, width: 200, height: 400 }];
+  const r = await G.plan(nodes, fakeNeed, CFG);
+  const a = byId(r.nodes).get('a');
+  assert.ok(a.height >= a.width, 'still taller than wide: ' + a.width + 'x' + a.height);
+});
